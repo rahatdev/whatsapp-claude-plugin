@@ -140,6 +140,10 @@ import { isInsideAny, parseAttachDirs } from "./lib/attach-dirs";
 import { formatSentLine, parseSentLog } from "./lib/sent-log";
 import { formatGroupList } from "./lib/group-list";
 import {
+  matchesSelfChatTrigger,
+  parseSelfChatTrigger,
+} from "./lib/self-chat-trigger";
+import {
   contactName,
   hasSavedName,
   mergeContact,
@@ -274,6 +278,14 @@ const ATTACH_DIRS =
 // once it has been delivered to Claude. Linked device only; the rules for
 // which message and which key are in lib/read-receipts.ts.
 const READ_RECEIPTS = readReceiptsEnabled(process.env.WHATSAPP_READ_RECEIPTS);
+// Default unset: everything the owner sends in their own "Message yourself"
+// chat goes to Claude. WHATSAPP_SELF_CHAT_TRIGGER=nora limits that to
+// messages (or voice transcripts) that start with the word; the rest are
+// logged as notes to self and never notified, so they cost no turn. Matching
+// rules are in lib/self-chat-trigger.ts. Read once: a change needs a restart.
+const SELF_CHAT_TRIGGER = parseSelfChatTrigger(
+  process.env.WHATSAPP_SELF_CHAT_TRIGGER,
+);
 // How long any stored log line lives (why one horizon, and why it is capped:
 // resolveTtlMs in lib/message-view.ts). Read here, not in the lib, so the lib
 // stays pure. TTL_NOTE is logged at startup rather than here - logDiag's own
@@ -5047,7 +5059,15 @@ async function transcribeAudio(filePath: string): Promise<string | null> {
 // codes as a side effect (server.ts:1584-1602) — a message the owner sent must
 // never burn a pairing slot or trigger a "pairing required" reply. Only gate's
 // pure reads are reused.
-async function logOwnerHandReply(msg: WAMessage): Promise<void> {
+// selfNote: a message in the owner's own self-chat that is NOT for Claude (no
+// trigger word, see SELF_CHAT_TRIGGER). Logged here, through the same access
+// checks, as the owner's line, with two differences: it never marks the chat
+// replied (a note to self typed while a command is still waiting is not an
+// answer to it), and a voice note can carry its transcript as the text.
+async function logOwnerHandReply(
+  msg: WAMessage,
+  selfNote?: { text?: string },
+): Promise<void> {
   const chatId = msg.key.remoteJid!;
   if (
     chatId === "status@broadcast" ||
@@ -5079,7 +5099,7 @@ async function logOwnerHandReply(msg: WAMessage): Promise<void> {
   // payload too — msg.documentMessage etc. is undefined on those until
   // unwrapped, so a forwarded file silently read as "no media" without this.
   const content = normalizeMessageContent(msg.message) ?? msg.message;
-  const text = extractText(content);
+  const text = selfNote?.text ?? extractText(content);
   const media = classifyMedia(content);
   if (!text && !media) return; // reaction / protocol message — see NOTE 3
   // Self-sent media (Notes to Self, or the owner sending into any configured
@@ -5098,7 +5118,7 @@ async function logOwnerHandReply(msg: WAMessage): Promise<void> {
   // BEFORE the await, which is what markReplied's no-snapshot call relies
   // on: resolveGroupName can take up to 10s, and a group message landing in
   // that window was flipped to replied by a hand reply that never saw it.
-  markReplied(chatId);
+  if (!selfNote) markReplied(chatId);
   const groupName = isGroup ? await resolveGroupName(chatId) : undefined;
 
   persistMessage({
@@ -5290,6 +5310,10 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   if (pollUpdate) return handlePollVote(msg, pollUpdate, backlog);
   // fromMe: our own echo, or the owner typing on their phone.
   let selfChat = false;
+  // A self-chat voice note while a trigger word is set: whether it is for
+  // Claude is only known once it is transcribed, so the ack reaction and
+  // "typing…" wait for that (a note to self must not look picked up).
+  let selfChatAwaitingTranscript = false;
   if (msg.key.fromMe) {
     if (wasSentByServer(msg.key.id)) return;
     // Before the hand-reply path claims it. When the owner IS the linked
@@ -5329,6 +5353,22 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
     const content = normalizeMessageContent(msg.message) ?? msg.message;
     if (!extractText(content) && !classifyMedia(content)) return;
     if (msg.key.id && messageAlreadyLogged(msg.key.id)) return;
+    // The trigger word, when one is set. Checked after the permission claim
+    // above, so "yes <id>" never needs it. Text and captions are checked
+    // here, before anything is sent; media with no caption (a photo, a
+    // document) has no word to check and is a note. A voice note is checked
+    // once transcribed below, except a backlog one: backlog is never
+    // downloaded or transcribed, so it cannot be verified and is a note.
+    if (SELF_CHAT_TRIGGER) {
+      const kind = classifyMedia(content)?.kind;
+      if (kind === "voice" || kind === "audio") {
+        if (backlog) return logOwnerHandReply(msg, {});
+        selfChatAwaitingTranscript = true;
+      } else if (
+        !matchesSelfChatTrigger(extractText(content), SELF_CHAT_TRIGGER)
+      )
+        return logOwnerHandReply(msg, {});
+    }
     selfChat = true;
   }
   if (wasSentByServer(msg.key.id)) return;
@@ -5509,11 +5549,14 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   if (!backlog && tryClaimPermissionReply(msg, remoteJid, text)) return;
 
   // Ack reaction
-  if (!backlog && access.ackReaction && sock && messageId) {
-    void sendTracked(remoteJid, {
-      react: { text: access.ackReaction, key: msg.key },
-    }).catch(() => {});
-  }
+  const sendAck = () => {
+    if (!backlog && access.ackReaction && sock && messageId) {
+      void sendTracked(remoteJid, {
+        react: { text: access.ackReaction, key: msg.key },
+      }).catch(() => {});
+    }
+  };
+  if (!selfChatAwaitingTranscript) sendAck();
 
   // Media handling
   let imagePath: string | undefined;
@@ -5535,8 +5578,9 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   // protocol message from an allowed chat also reaches this line, and is
   // never delivered or answered (the check after media handling undoes it).
   const typingWasUp = typing.isActive(remoteJid);
-  const typingRoutable = !backlog && !!(text || media);
-  if (sock && !backlog) {
+  const typingRoutable =
+    !backlog && !!(text || media) && !selfChatAwaitingTranscript;
+  if (sock && !backlog && !selfChatAwaitingTranscript) {
     if (typingRoutable && TYPING_LOOP_MS > 0) typing.start(remoteJid);
     else void sock.sendPresenceUpdate("composing", remoteJid).catch(() => {});
   }
@@ -5591,6 +5635,33 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
         );
         writeFileSync(audioPath, buffer);
         const transcript = await transcribeAudio(audioPath);
+        if (selfChatAwaitingTranscript && SELF_CHAT_TRIGGER) {
+          // Not for Claude: no trigger word, or nothing to check it in. A
+          // failed transcription is not delivered while a trigger is set
+          // (the note may well be a note to self); it is logged, with its
+          // kind, so catch_up shows it and download_attachment can fetch it.
+          if (
+            !transcript ||
+            !matchesSelfChatTrigger(transcript, SELF_CHAT_TRIGGER)
+          ) {
+            if (!transcript)
+              logDiag(
+                `${LOG_PREFIX}: self-chat voice note not delivered: transcription failed and a trigger word is set\n`,
+              );
+            return logOwnerHandReply(msg, {
+              ...(transcript ? { text: `[Voice message] ${transcript}` } : {}),
+            });
+          }
+          // For Claude: what was held back above goes out now.
+          sendAck();
+          if (sock) {
+            if (TYPING_LOOP_MS > 0) typing.start(remoteJid);
+            else
+              void sock
+                .sendPresenceUpdate("composing", remoteJid)
+                .catch(() => {});
+          }
+        }
         if (transcript) {
           // Replace text with transcript — Claude sees it as a regular text message
           text = `[Voice message] ${transcript}`;
@@ -5603,6 +5674,8 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
         }
       } catch (err) {
         logDiag(`${LOG_PREFIX}: voice download/transcribe failed: ${err}\n`);
+        // Same rule as a failed transcription: unverifiable, so a note.
+        if (selfChatAwaitingTranscript) return logOwnerHandReply(msg, {});
         attachment = {
           kind: media.kind,
           file_id: messageId,

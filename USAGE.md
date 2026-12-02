@@ -123,6 +123,34 @@ A `yes <code>` or `no <code>` typed there still answers a pending permission req
 Your own reactions in that chat (a 👍 on a permission request, say) are not delivered.
 This needs your own number on the allowlist, which pairing does for you; with `dmPolicy` set to `disabled`, the chat is ignored like every other DM.
 
+#### Only when you say the word: `WHATSAPP_SELF_CHAT_TRIGGER`
+
+If you also use "Message yourself" for ordinary notes, set a trigger word so only messages meant for Claude wake the session:
+
+```bash
+# ~/.whatsapp-channel/.env
+WHATSAPP_SELF_CHAT_TRIGGER=nora
+```
+
+Put it in `~/.whatsapp-channel/.env` (or the environment) and restart the sessions; the server reads it once, at startup, and the session holding the connection is the one whose value counts.
+With it set, a message reaches Claude only when its text, or a voice note's transcript, starts with the word.
+Case and punctuation do not matter, and one opener such as "hey", "hi" or "ok" may come first, so `Nora, check the build`, `hey nora check the build` and `#nora check the build` all count.
+It has to be the whole word at the start: `Noranda shares` and `ask nora later` do not.
+The message reaches Claude as you wrote it, word included.
+
+Everything else you send there is a note to self: it is logged as your own line, so `catch_up` shows it, but Claude is not notified, it is not counted in `unreplied`, and it gets no ack reaction or "typing…".
+A note never marks a command that is still waiting as answered.
+In particular:
+
+- A voice note is transcribed first to look for the word, and a voice note without it is kept as a note with its transcript.
+- A voice note that cannot be transcribed is not delivered while a trigger is set (it is logged as a note with the voice attached, and `diag.log` says why).
+- A voice note from the backlog replayed after a reconnect is never transcribed, so it is always a note.
+- A photo, document or video counts only if its caption starts with the word.
+- `yes <code>` and `no <code>` still answer a permission request without the word.
+- `/new` cannot be used from your own chat while a trigger is set, because it must be the whole message.
+
+Leave the setting out (the default) and everything you send there goes to Claude, as above.
+
 ### Permission relay
 
 When Claude needs to run a tool that requires approval and no one is at the terminal, the request is forwarded to all allowlisted WhatsApp contacts. Reply `yes <code>` or `no <code>` from WhatsApp to approve or deny.
