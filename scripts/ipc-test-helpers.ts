@@ -29,7 +29,8 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export function startFakePrimary(
   dir: string,
   token: string,
-  notifyAfterHello?: { method: string; params: unknown },
+  notifyAfterHello?:
+    { method: string; params: unknown } | { method: string; params: unknown }[],
 ): Promise<{ close(): void }> {
   const path = ipcSocketPath(resolve(dir));
   const sockets = new Set<Socket>();
@@ -49,8 +50,8 @@ export function startFakePrimary(
           }
           authed = true;
           s.write(encode({ type: "result", id: IPC_HELLO_ID, result: "ok" }));
-          if (notifyAfterHello)
-            s.write(encode({ type: "notify", ...notifyAfterHello }));
+          for (const frame of [notifyAfterHello ?? []].flat())
+            s.write(encode({ type: "notify", ...frame }));
           continue;
         }
         if (msg.type === "call") {

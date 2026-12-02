@@ -183,4 +183,96 @@ describe("ipc relay (secondary)", () => {
       primary.close();
     }
   }, 60_000);
+
+  // WHATSAPP_SELF_CHAT_SESSION on the secondary path: the primary broadcasts
+  // every notification, and each secondary decides whether its own session
+  // is handed a self-chat one (lib/self-chat-handler.ts).
+  async function secondaryOutput(
+    token: string,
+    agent: string | undefined,
+  ): Promise<string> {
+    const dir = mkdtempSync(join(tmpdir(), "wa-relay-handler-"));
+    writeFileSync(join(dir, ".ipc-token"), token + "\n", { mode: 0o600 });
+    writeFileSync(
+      join(dir, ".server.lock"),
+      `${process.pid}\n${ownStartTime()}\n\n`,
+    );
+    const primary = await startFakePrimary(dir, token, [
+      {
+        method: "notifications/claude/channel",
+        params: {
+          content: "SELF-CHAT-COMMAND",
+          meta: { chat_id: "1@lid", message_id: "s1", self_chat: "true" },
+        },
+      },
+      {
+        method: "notifications/claude/channel",
+        params: {
+          content: "CONTACT-MESSAGE",
+          meta: { chat_id: "2@s.whatsapp.net", message_id: "c1" },
+        },
+      },
+    ]);
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      WHATSAPP_STATE_DIR: dir,
+      WHATSAPP_SELF_CHAT_SESSION: "nora",
+      CLAUDE_CODE_AGENT: agent,
+    };
+    if (agent === undefined) delete env.CLAUDE_CODE_AGENT;
+    delete env.WHATSAPP_SESSION_NAME;
+    const child = spawn("bun", [SERVER], {
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (d) => (stderr += d));
+    try {
+      for (
+        let i = 0;
+        i < 60 && !stderr.includes("ipc: connected to primary");
+        i++
+      ) {
+        await sleep(500);
+      }
+      expect(stderr).toContain("ipc: connected to primary");
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "t", version: "1" },
+          },
+        }) + "\n",
+      );
+      // The contact message is the second frame, so once it is out the
+      // first has been decided too.
+      for (let i = 0; i < 40 && !stdout.includes("CONTACT-MESSAGE"); i++) {
+        await sleep(250);
+      }
+      expect(stdout).toContain("CONTACT-MESSAGE");
+      return stdout;
+    } finally {
+      child.kill();
+      primary.close();
+    }
+  }
+
+  test("a secondary that is not the self-chat handler withholds self-chat notifications only", async () => {
+    const out = await secondaryOutput("c".repeat(64), undefined);
+    expect(out).not.toContain("SELF-CHAT-COMMAND");
+  }, 60_000);
+
+  test("the secondary that is the self-chat handler re-emits them", async () => {
+    const out = await secondaryOutput("d".repeat(64), "nora");
+    expect(out).toContain("SELF-CHAT-COMMAND");
+  }, 60_000);
 });

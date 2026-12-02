@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.35.0",
+      notes: [
+        "WHATSAPP_SELF_CHAT_SESSION=nora: only that session is handed your own chat; others leave it.",
+      ],
+    },
+    {
       version: "0.34.0",
       notes: [
         'Linked device: what you send in "Message yourself" now reaches Claude, typed or as a voice note.',

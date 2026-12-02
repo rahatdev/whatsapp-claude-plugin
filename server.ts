@@ -140,6 +140,12 @@ import { isInsideAny, parseAttachDirs } from "./lib/attach-dirs";
 import { formatSentLine, parseSentLog } from "./lib/sent-log";
 import { formatGroupList } from "./lib/group-list";
 import {
+  notHandlerInstruction,
+  selfChatHandler,
+  sessionName,
+  withholdFromSession,
+} from "./lib/self-chat-handler";
+import {
   matchesSelfChatTrigger,
   parseSelfChatTrigger,
 } from "./lib/self-chat-trigger";
@@ -268,6 +274,14 @@ const ACCOUNT_NAME = process.env.WHATSAPP_ACCOUNT_NAME || "";
 // Opt out per-terminal with WHATSAPP_QUIET=1 - never a config file, so it
 // can't silently persist past the session that set it.
 const AUTO_NOTIFY = process.env.WHATSAPP_QUIET !== "1";
+// The one session that is handed the owner's own "Message yourself" chat
+// (WHATSAPP_SELF_CHAT_SESSION, matched against this session's name:
+// WHATSAPP_SESSION_NAME, else its Claude Code agent). Unset, every session is
+// handed it, as before. Rules in lib/self-chat-handler.ts. Applied where a
+// notification enters a session (the primary's own and each secondary's), so
+// it holds whichever process is primary.
+const SELF_CHAT_HANDLER = selfChatHandler(process.env);
+const SESSION_NAME = sessionName(process.env);
 // Opt-in directory allowlist for outbound attachments (see assertSendable).
 // Unset (null) keeps the default: any readable file outside the blocked paths.
 const ATTACH_DIRS =
@@ -956,8 +970,11 @@ function connectToPrimary(
       for (const msg of buf.push(chunk)) {
         if (msg.type === "notify") {
           // Re-emit the primary's inbound-message notification to this
-          // secondary's own MCP client, unchanged.
+          // secondary's own MCP client, unchanged - unless it is the owner's
+          // self-chat and another session is named to handle it.
           const params = msg.params as Record<string, unknown>;
+          if (withholdFromSession(params, SELF_CHAT_HANDLER, SESSION_NAME))
+            continue;
           if (!mcpReady) {
             if (
               pendingSecondaryNotifications.length >= PENDING_NOTIFICATIONS_CAP
@@ -1142,6 +1159,12 @@ async function becomePrimary(): Promise<void> {
   // mentioned. Empty when the variable was unset or taken as given.
   if (TTL_NOTE) logDiag(`${LOG_PREFIX}: ${TTL_NOTE}\n`);
   if (TYPING_NOTE) logDiag(`${LOG_PREFIX}: ${TYPING_NOTE}\n`);
+  if (SELF_CHAT_HANDLER)
+    logDiag(
+      `${LOG_PREFIX}: self-chat handler is "${SELF_CHAT_HANDLER}"; this session is ${
+        SESSION_NAME ? `"${SESSION_NAME}"` : "unnamed"
+      }, so it ${SELF_CHAT_HANDLER === SESSION_NAME ? "is" : "is not"} handed the self-chat\n`,
+    );
   // Said out loud, because a wrong value fails silently: every self-chat
   // message just becomes a note. The .env loader keeps inline "# ..." text,
   // so `nora # assistant` would need all three words.
@@ -3175,6 +3198,9 @@ const mcp = new Server(
       "",
       'A tag with self_chat="true" is the account owner writing in their own "Message yourself" chat from their own phone: they are talking to you directly, not passing on someone else\'s message. A plain note to self that asks nothing needs no reply. If it asks for work that belongs to another session, or to a new one, and you have tools to hand work to a session or start one, you may use them; then say in that chat what you did.',
       "",
+      ...(SELF_CHAT_HANDLER && SELF_CHAT_HANDLER !== SESSION_NAME
+        ? [notHandlerInstruction(SELF_CHAT_HANDLER), ""]
+        : []),
       'reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions. WhatsApp supports any emoji for reactions (no whitelist restriction).',
       "",
       "On session start, call the status tool immediately to check connection state and show the pairing code if the device is not yet paired. Then call the catch_up tool with NO arguments: it returns how many messages are waiting per chat (with an @ where a mention-gated group addressed you) and the open tasks from tasks.md - counts only, no message text and no chat_id. To read or answer one of them, call catch_up again with `chat` set to that name; that view carries the chat_id, which is what reply needs. Do NOT call unreplied to open a session - it returns the full text of everything outstanding, which is what counts-only exists to avoid; it is there for when you actually want that dump. Resume any open tasks.",
@@ -5298,6 +5324,9 @@ async function handlePollVote(
       poll_id: pollId,
       option: picked.join(", "),
       ...(ACCOUNT_NAME ? { account: ACCOUNT_NAME } : {}),
+      // The owner voting in their own chat: theirs, so it follows the same
+      // one-session rule as their messages there.
+      ...(fromMe && isOwnSelfChat(chatJid) ? { self_chat: "true" } : {}),
       ...(isGroup
         ? {
             chat_type: "group",
@@ -5308,14 +5337,17 @@ async function handlePollVote(
         : {}),
     },
   };
-  mcp
-    .notification({
-      method: "notifications/claude/channel",
-      params: notifyParams,
-    })
-    .catch((err) => {
-      logDiag(`${LOG_PREFIX}: failed to deliver poll vote to Claude: ${err}\n`);
-    });
+  if (!withholdFromSession(notifyParams, SELF_CHAT_HANDLER, SESSION_NAME))
+    mcp
+      .notification({
+        method: "notifications/claude/channel",
+        params: notifyParams,
+      })
+      .catch((err) => {
+        logDiag(
+          `${LOG_PREFIX}: failed to deliver poll vote to Claude: ${err}\n`,
+        );
+      });
   broadcastToSecondaries("notifications/claude/channel", notifyParams);
   // A vote is a follow-up for the agent like any inbound message.
   if (TYPING_LOOP_MS > 0) typing.start(chatJid);
@@ -5531,35 +5563,42 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
       backlog,
       key: msg.key,
     });
-    mcp
-      .notification({
-        method: "notifications/claude/channel",
-        params: {
-          content:
-            "The user requested /new — clear your conversation context for this chat and start fresh. Do not reference prior messages.",
-          meta: {
-            chat_id: remoteJid,
-            message_id: messageId,
-            user: "system",
-            user_id: "system",
-            ts: new Date(timestamp * 1000).toISOString(),
-            ...(isGroup
-              ? {
-                  chat_type: "group",
-                  group_config_path: groupConfigPath(remoteJid),
-                  group_memory_path: groupMemoryPath(remoteJid),
-                }
-              : {}),
-          },
-        },
-      })
-      .then(() => {
-        if (newReadKey && sock && !(sock instanceof CloudApiSocket))
-          sock.readMessages([newReadKey]).catch((err) => {
-            logDiag(`${LOG_PREFIX}: read receipt failed: ${err}\n`);
-          });
-      })
-      .catch(() => {});
+    const newParams = {
+      content:
+        "The user requested /new — clear your conversation context for this chat and start fresh. Do not reference prior messages.",
+      meta: {
+        chat_id: remoteJid,
+        message_id: messageId,
+        user: "system",
+        user_id: "system",
+        ts: new Date(timestamp * 1000).toISOString(),
+        ...(selfChat ? { self_chat: "true" } : {}),
+        ...(isGroup
+          ? {
+              chat_type: "group",
+              group_config_path: groupConfigPath(remoteJid),
+              group_memory_path: groupMemoryPath(remoteJid),
+            }
+          : {}),
+      },
+    };
+    if (!withholdFromSession(newParams, SELF_CHAT_HANDLER, SESSION_NAME))
+      mcp
+        .notification({
+          method: "notifications/claude/channel",
+          params: newParams,
+        })
+        .then(() => {
+          if (newReadKey && sock && !(sock instanceof CloudApiSocket))
+            sock.readMessages([newReadKey]).catch((err) => {
+              logDiag(`${LOG_PREFIX}: read receipt failed: ${err}\n`);
+            });
+        })
+        .catch(() => {});
+    // The self-chat's own session may be a secondary, and it is the one whose
+    // context /new is about. Other chats keep the old primary-only /new.
+    if (selfChat)
+      broadcastToSecondaries("notifications/claude/channel", newParams);
     return;
   }
 
@@ -5817,20 +5856,23 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
     backlog,
     key: msg.key,
   });
-  mcp
-    .notification({
-      method: "notifications/claude/channel",
-      params: notifyParams,
-    })
-    .then(() => {
-      if (readKey && sock && !(sock instanceof CloudApiSocket))
-        sock.readMessages([readKey]).catch((err) => {
-          logDiag(`${LOG_PREFIX}: read receipt failed: ${err}\n`);
-        });
-    })
-    .catch((err) => {
-      logDiag(`${LOG_PREFIX}: failed to deliver inbound to Claude: ${err}\n`);
-    });
+  // Not into this session when the self-chat belongs to another one; the
+  // secondaries decide for themselves below.
+  if (!withholdFromSession(notifyParams, SELF_CHAT_HANDLER, SESSION_NAME))
+    mcp
+      .notification({
+        method: "notifications/claude/channel",
+        params: notifyParams,
+      })
+      .then(() => {
+        if (readKey && sock && !(sock instanceof CloudApiSocket))
+          sock.readMessages([readKey]).catch((err) => {
+            logDiag(`${LOG_PREFIX}: read receipt failed: ${err}\n`);
+          });
+      })
+      .catch((err) => {
+        logDiag(`${LOG_PREFIX}: failed to deliver inbound to Claude: ${err}\n`);
+      });
   broadcastToSecondaries("notifications/claude/channel", notifyParams);
   // Handed to the agent: "typing…" stays up (started before media handling)
   // until it replies here (the reply tool stops it) or

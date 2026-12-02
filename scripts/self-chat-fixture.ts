@@ -263,7 +263,13 @@ export function startSelfChatServer(options: SelfChatServerOptions = {}) {
     reserve.stop(true);
     const env = { ...process.env };
     for (const key of Object.keys(env))
-      if (key.startsWith("WHATSAPP_") || key.endsWith("TRANSCRIPTION_PROVIDER"))
+      if (
+        key.startsWith("WHATSAPP_") ||
+        key.endsWith("TRANSCRIPTION_PROVIDER") ||
+        // A session's name (see lib/self-chat-handler.ts) must come from the
+        // test, not from whatever agent happens to run the suite.
+        key === "CLAUDE_CODE_AGENT"
+      )
         delete env[key];
     child = spawn(
       "bun",
@@ -351,5 +357,6 @@ export function startSelfChatServer(options: SelfChatServerOptions = {}) {
     notifications,
     stderr: () => stderr,
     stateDir: () => dir,
+    instructions: (): string => replies.get(1)?.result?.instructions ?? "",
   };
 }
