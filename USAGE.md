@@ -125,6 +125,25 @@ A `yes <code>` or `no <code>` typed there still answers a pending permission req
 Your own reactions in that chat (a 👍 on a permission request, say) are not delivered.
 This needs your own number on the allowlist, which pairing does for you; with `dmPolicy` set to `disabled`, the chat is ignored like every other DM.
 
+#### One session answers: `WHATSAPP_SELF_CHAT_SESSION`
+
+Every session on the machine shares the one WhatsApp connection, and each session started with the channel flag is handed every message, so a command to yourself can be answered once per session.
+Name the one session that should answer your own chat:
+
+```bash
+# ~/.whatsapp-channel/.env
+WHATSAPP_SELF_CHAT_SESSION=nora
+```
+
+A session's name is `WHATSAPP_SESSION_NAME` from its own environment, or else the Claude Code agent it runs as (`claude --agent nora`, which is how Flightdeck launches an agent).
+Only that session is handed messages from your own chat; every other session is told, in its instructions, to leave that chat alone even when `catch_up` lists what is waiting there.
+Other chats are handed to every session as before.
+If the named session is not running, your messages wait in the log as unreplied, and it finds them with `catch_up` when it starts; nothing else answers them.
+Restart the sessions after setting it.
+
+With Flightdeck, attach the WhatsApp connector to one agent (its page, or `"connectors": ["whatsapp-channel@whatsapp-claude-plugin"]` in its `agent.json`), switch on Standing so one session of it is always open, and set `WHATSAPP_SELF_CHAT_SESSION` to its id.
+That agent can then answer you itself, hand the work to a running session, or start a new one with Flightdeck's own tools.
+
 #### Only when you say the word: `WHATSAPP_SELF_CHAT_TRIGGER`
 
 If you also use "Message yourself" for ordinary notes, set a trigger word so only messages meant for Claude wake the session:
