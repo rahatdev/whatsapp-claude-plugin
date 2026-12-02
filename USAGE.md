@@ -119,9 +119,41 @@ When the linked device is your own number, your "Message yourself" chat (note-to
 Anything you type there, and any voice note you record there, reaches Claude like a message from an allowlisted contact: it is logged, counted in `unreplied`, and pushed into the session.
 Voice notes are transcribed the same way as everyone else's (see [Voice transcription](./README.md#voice-transcription-optional)); if transcription fails or is not set up, the note arrives as an attachment Claude can fetch with `download_attachment`.
 Claude's replies land in the same chat, and the server never treats them as new messages from you.
+These messages carry `self_chat="true"`, so the session knows they are your own words rather than a contact's.
+A session cannot answer its own permission request there: the `react` tool refuses a permission request, and a reaction the server itself sent never counts as yours.
 A `yes <code>` or `no <code>` typed there still answers a pending permission request first, and is not passed on as chat.
 Your own reactions in that chat (a 👍 on a permission request, say) are not delivered.
 This needs your own number on the allowlist, which pairing does for you; with `dmPolicy` set to `disabled`, the chat is ignored like every other DM.
+
+#### Only when you say the word: `WHATSAPP_SELF_CHAT_TRIGGER`
+
+If you also use "Message yourself" for ordinary notes, set a trigger word so only messages meant for Claude wake the session:
+
+```bash
+# ~/.whatsapp-channel/.env
+WHATSAPP_SELF_CHAT_TRIGGER=nora
+```
+
+Put it in `~/.whatsapp-channel/.env` (or the environment) and restart the sessions; the server reads it once, at startup, and the session holding the connection is the one whose value counts.
+`diag.log` says at startup which words it is waiting for; the `.env` file has no comments after a value, so `nora # assistant` would need all three words.
+With it set, a message reaches Claude only when its text, or a voice note's transcript, starts with the word.
+Case and punctuation do not matter, and one opener such as "hey", "hi" or "ok" may come first, so `Nora, check the build`, `hey nora check the build` and `#nora check the build` all count.
+It has to be the whole word at the start: `Noranda shares`, `Nora's birthday` and `ask nora later` do not.
+The message reaches Claude as you wrote it, word included.
+
+Everything else you send there is a note to self: it is logged as your own line, so `catch_up` shows it, but Claude is not notified, it is not counted in `unreplied`, and it gets no ack reaction or "typing…".
+A note never marks a command that is still waiting as answered.
+In particular:
+
+- A voice note is transcribed first to look for the word, and a voice note without it is kept as a note with its transcript.
+  So every voice note you record there is transcribed, including with a cloud provider (Groq, OpenAI) if that is what you set up.
+- A voice note that cannot be transcribed is not delivered while a trigger is set (it is logged as a note with the voice attached, and `diag.log` says why).
+- A voice note from the backlog replayed after a reconnect is never transcribed, so it is always a note.
+- A photo, document or video counts only if its caption starts with the word.
+- `yes <code>` and `no <code>` still answer a permission request without the word.
+- `/new` cannot be used from your own chat while a trigger is set, because it must be the whole message.
+
+Leave the setting out (the default) and everything you send there goes to Claude, as above.
 
 ### Permission relay
 
@@ -146,7 +178,7 @@ See **[ACCESS.md](./ACCESS.md)** for DM policies, groups, mention detection, del
 | `unreplied`           | List received messages not yet replied to, with their chat_ids. Pass `chat_id` for one chat. Shows at most 100 per call (the newest), after that filter; `wait_for_messages` has the same ceiling.                                                                                                                                                                                                                                   |
 | `wait_for_messages`   | Park up to 40s for messages this connection has not been handed yet. The first call returns whatever is already unreplied; later calls only what arrived since. Mainly for MCP clients other than Claude Code, which pushes messages into the session itself.                                                                                                                                                                        |
 | `catch_up`            | Without `chat`: **counts only** - one line per chat that has something waiting, with an `@` where a mention-gated group addressed you, plus open items from `~/.whatsapp-channel/tasks.md`. No message text, no chat_id. Pass `chat` (a chat_id or part of a group/contact name) to read one chat: its recent two-way conversation, waiting messages first (retention: see "Your own replies" below), and the chat_id `reply` needs. |
-| `list_groups`         | List every group the account is in, with JID, allowlist state, and roster-grant state. Also refreshes the local group name cache the access wizard reads.                                                                                                                                                                                                                                                                            |
+| `list_groups`         | List the allowlisted groups the account is in, with JID and roster-grant state; other groups are not shown (add one with `/whatsapp-channel:access review`). Also refreshes the local group name cache the access wizard reads.                                                                                                                                                                                                      |
 | `group_roster`        | List a group's members by saved name, or a masked number — never raw. Requires [roster access](./ACCESS.md#group-roster--all-mentions).                                                                                                                                                                                                                                                                                              |
 
 ### Your own replies
