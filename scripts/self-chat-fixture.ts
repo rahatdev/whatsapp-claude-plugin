@@ -263,6 +263,10 @@ export function startSelfChatServer(options: SelfChatServerOptions = {}) {
           WHATSAPP_STATE_DIR: dir,
           WHATSAPP_TRANSCRIPTION_PROVIDER: "local",
           WHATSAPP_QUIET: "1",
+          // Typing at pickup only: the kept-up loop re-sends "composing" every
+          // 8s while a message waits, and the fake records presence, so a
+          // "nothing was sent" check would depend on how fast a file runs.
+          WHATSAPP_TYPING_MAX_MINUTES: "0",
           FAKE_WA_PORT: String(port),
           FAKE_WA_SENT: sentLog,
           ...options.env,

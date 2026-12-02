@@ -28,6 +28,8 @@ const {
   notifications,
   stateDir,
 } = startSelfChatServer({
+  // The fixture already limits typing to the single update at pickup, which
+  // is still recorded, so "no typing" is a real check.
   env: { WHATSAPP_SELF_CHAT_TRIGGER: "Nora" },
   access: { ackReaction: "👀" },
 });
@@ -45,6 +47,19 @@ const ownerNote = (id: string) =>
   loggedLines().find((l) => l.id === id && l.direction === "out");
 
 describe("self-chat trigger word (WHATSAPP_SELF_CHAT_TRIGGER)", () => {
+  test("a note is logged even as the first message after start", async () => {
+    // Nothing has been through the inbound route yet, so the note path relies
+    // on what the server knows about its own @lid from connecting alone.
+    const before = sends().length;
+    await upsert({
+      key: { remoteJid: OWN_LID, fromMe: true, id: "TRIG-FIRST-NOTE" },
+      message: { conversation: "first thing: water the plants" },
+    });
+    await until(() => !!ownerNote("TRIG-FIRST-NOTE"));
+    expect(channelNotes().length).toBe(0);
+    expect(sentSince(before)).toEqual([]);
+  }, 20000);
+
   test("typed text that starts with the word reaches Claude unchanged", async () => {
     await upsert({
       key: { remoteJid: OWN_LID, fromMe: true, id: "TRIG-TEXT-YES" },
@@ -59,6 +74,11 @@ describe("self-chat trigger word (WHATSAPP_SELF_CHAT_TRIGGER)", () => {
       replied: false,
     });
     await until(() => sends().some((s) => s.content.react === "👀"));
+    expect(
+      sends().some(
+        (s) => s.jid === OWN_LID && s.content.presence === "composing",
+      ),
+    ).toBe(true);
   }, 20000);
 
   test("typed text without the word is an owner note: logged, never notified or acked", async () => {
