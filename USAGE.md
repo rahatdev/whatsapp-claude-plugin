@@ -136,9 +136,14 @@ WHATSAPP_SELF_CHAT_SESSION=nora
 ```
 
 A session's name is `WHATSAPP_SESSION_NAME` from its own environment, or else the Claude Code agent it runs as (`claude --agent nora`, which is how Flightdeck launches an agent).
+Set `WHATSAPP_SESSION_NAME` only in one session's own environment, never in the shared `.env`, or every session would be the handler.
+The named session must also be started with the channel flag (or, in Flightdeck, the WhatsApp connector), or it is never handed anything; `diag.log` says at startup what each session's name is and whether it is the handler.
 Only that session is handed messages from your own chat; every other session is told, in its instructions, to leave that chat alone even when `catch_up` lists what is waiting there.
 Other chats are handed to every session as before.
-If the named session is not running, your messages wait in the log as unreplied, and it finds them with `catch_up` when it starts; nothing else answers them.
+If the named session is not running, your messages wait in the log as unreplied, and it finds them with `catch_up` when it starts; nothing else answers them, though the chat still shows the ack reaction and "typing…" as it would for any message that was picked up.
+Run one session under that name: two of them would both answer.
+`/new` and your own poll votes in that chat follow the same rule.
+Every session must be on 0.35.0 or later for this to hold: an older one still hands your chat to its own session, and an older primary does not route it at all.
 Restart the sessions after setting it.
 
 With Flightdeck, attach the WhatsApp connector to one agent (its page, or `"connectors": ["whatsapp-channel@whatsapp-claude-plugin"]` in its `agent.json`), switch on Standing so one session of it is always open, and set `WHATSAPP_SELF_CHAT_SESSION` to its id.

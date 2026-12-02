@@ -1159,6 +1159,12 @@ async function becomePrimary(): Promise<void> {
   // mentioned. Empty when the variable was unset or taken as given.
   if (TTL_NOTE) logDiag(`${LOG_PREFIX}: ${TTL_NOTE}\n`);
   if (TYPING_NOTE) logDiag(`${LOG_PREFIX}: ${TYPING_NOTE}\n`);
+  if (SELF_CHAT_HANDLER)
+    logDiag(
+      `${LOG_PREFIX}: self-chat handler is "${SELF_CHAT_HANDLER}"; this session is ${
+        SESSION_NAME ? `"${SESSION_NAME}"` : "unnamed"
+      }, so it ${SELF_CHAT_HANDLER === SESSION_NAME ? "is" : "is not"} handed the self-chat\n`,
+    );
   // Said out loud, because a wrong value fails silently: every self-chat
   // message just becomes a note. The .env loader keeps inline "# ..." text,
   // so `nora # assistant` would need all three words.
@@ -5318,6 +5324,9 @@ async function handlePollVote(
       poll_id: pollId,
       option: picked.join(", "),
       ...(ACCOUNT_NAME ? { account: ACCOUNT_NAME } : {}),
+      // The owner voting in their own chat: theirs, so it follows the same
+      // one-session rule as their messages there.
+      ...(fromMe && isOwnSelfChat(chatJid) ? { self_chat: "true" } : {}),
       ...(isGroup
         ? {
             chat_type: "group",
@@ -5328,14 +5337,17 @@ async function handlePollVote(
         : {}),
     },
   };
-  mcp
-    .notification({
-      method: "notifications/claude/channel",
-      params: notifyParams,
-    })
-    .catch((err) => {
-      logDiag(`${LOG_PREFIX}: failed to deliver poll vote to Claude: ${err}\n`);
-    });
+  if (!withholdFromSession(notifyParams, SELF_CHAT_HANDLER, SESSION_NAME))
+    mcp
+      .notification({
+        method: "notifications/claude/channel",
+        params: notifyParams,
+      })
+      .catch((err) => {
+        logDiag(
+          `${LOG_PREFIX}: failed to deliver poll vote to Claude: ${err}\n`,
+        );
+      });
   broadcastToSecondaries("notifications/claude/channel", notifyParams);
   // A vote is a follow-up for the agent like any inbound message.
   if (TYPING_LOOP_MS > 0) typing.start(chatJid);
@@ -5551,35 +5563,42 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
       backlog,
       key: msg.key,
     });
-    mcp
-      .notification({
-        method: "notifications/claude/channel",
-        params: {
-          content:
-            "The user requested /new — clear your conversation context for this chat and start fresh. Do not reference prior messages.",
-          meta: {
-            chat_id: remoteJid,
-            message_id: messageId,
-            user: "system",
-            user_id: "system",
-            ts: new Date(timestamp * 1000).toISOString(),
-            ...(isGroup
-              ? {
-                  chat_type: "group",
-                  group_config_path: groupConfigPath(remoteJid),
-                  group_memory_path: groupMemoryPath(remoteJid),
-                }
-              : {}),
-          },
-        },
-      })
-      .then(() => {
-        if (newReadKey && sock && !(sock instanceof CloudApiSocket))
-          sock.readMessages([newReadKey]).catch((err) => {
-            logDiag(`${LOG_PREFIX}: read receipt failed: ${err}\n`);
-          });
-      })
-      .catch(() => {});
+    const newParams = {
+      content:
+        "The user requested /new — clear your conversation context for this chat and start fresh. Do not reference prior messages.",
+      meta: {
+        chat_id: remoteJid,
+        message_id: messageId,
+        user: "system",
+        user_id: "system",
+        ts: new Date(timestamp * 1000).toISOString(),
+        ...(selfChat ? { self_chat: "true" } : {}),
+        ...(isGroup
+          ? {
+              chat_type: "group",
+              group_config_path: groupConfigPath(remoteJid),
+              group_memory_path: groupMemoryPath(remoteJid),
+            }
+          : {}),
+      },
+    };
+    if (!withholdFromSession(newParams, SELF_CHAT_HANDLER, SESSION_NAME))
+      mcp
+        .notification({
+          method: "notifications/claude/channel",
+          params: newParams,
+        })
+        .then(() => {
+          if (newReadKey && sock && !(sock instanceof CloudApiSocket))
+            sock.readMessages([newReadKey]).catch((err) => {
+              logDiag(`${LOG_PREFIX}: read receipt failed: ${err}\n`);
+            });
+        })
+        .catch(() => {});
+    // The self-chat's own session may be a secondary, and it is the one whose
+    // context /new is about. Other chats keep the old primary-only /new.
+    if (selfChat)
+      broadcastToSecondaries("notifications/claude/channel", newParams);
     return;
   }
 
