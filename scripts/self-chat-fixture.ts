@@ -78,14 +78,20 @@ function makeFakeSocket() {
       // The relay (a socket write, so a macrotask) is awaited before the echo
       // is scheduled, as in Baileys.
       await new Promise((r) => setTimeout(r, 1));
-      appendFileSync(SENT, JSON.stringify({ jid, id, content: "text" in content ? { text: content.text } : "react" in content ? { react: content.react.text } : { other: true } }) + "\\n");
+      appendFileSync(SENT, JSON.stringify({ jid, id, content: "text" in content ? { text: content.text } : "react" in content ? { react: content.react.text, to: content.react.key?.id } : { other: true } }) + "\\n");
       // "[early echo]" in the text: the echo is handled before sendMessage
       // even returns, the extreme of the ordering above. Only an id recorded
       // before the send can recognise it.
       if ("text" in content && content.text.includes("[early echo]"))
         ev.emit("messages.upsert", { messages: [full], type: "append" });
       else
-        process.nextTick(() => ev.emit("messages.upsert", { messages: [full], type: "append" }));
+        process.nextTick(() => {
+          ev.emit("messages.upsert", { messages: [full], type: "append" });
+          // Baileys processes its own reaction like any other and emits
+          // messages.reaction with the reaction message's own key.
+          if ("react" in content)
+            ev.emit("messages.reaction", [{ reaction: { text: content.react.text, key: full.key }, key: content.react.key }]);
+        });
       return full;
     },
     async sendPresenceUpdate(type, jid) {
@@ -120,6 +126,8 @@ plugin({
         downloadMediaMessage: async (msg) => {
           const c = msg.message ?? {};
           const part = c.audioMessage ?? c.imageMessage ?? c.documentMessage ?? {};
+          // NODOWNLOAD in the url: the download itself fails.
+          if (String(part.url).includes("NODOWNLOAD")) throw new Error("media gone");
           return Buffer.from(String(part.url ?? "media"));
         },
       },
@@ -135,6 +143,7 @@ Bun.serve({
     const body = await req.json();
     if (url.pathname === "/open") current.ev.emit("connection.update", { connection: "open" });
     if (url.pathname === "/upsert") current.ev.emit("messages.upsert", body);
+    if (url.pathname === "/reaction") current.ev.emit("messages.reaction", body);
     return new Response("ok");
   },
 });
@@ -190,6 +199,9 @@ export function startSelfChatServer(options: SelfChatServerOptions = {}) {
     return res.text();
   }
   const now = () => Math.floor(Date.now() / 1000);
+  async function reaction(body: unknown) {
+    await control("/reaction", body);
+  }
   async function upsert(message: Record<string, unknown>, type = "notify") {
     await control("/upsert", {
       type,
@@ -329,6 +341,7 @@ export function startSelfChatServer(options: SelfChatServerOptions = {}) {
     tool,
     toolText,
     upsert,
+    reaction,
     now,
     loggedLines,
     sends,

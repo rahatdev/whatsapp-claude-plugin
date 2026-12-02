@@ -34,6 +34,11 @@ describe("matchesSelfChatTrigger", () => {
     "Hi nora",
     "OK Nora what's next",
     "nora",
+    "Nora.",
+    "Nora... check the build",
+    "Nora - check the build",
+    "Ｎｏｒａ, check the build",
+    "No\u200bra check the build",
   ])("matches %p", (text) => {
     expect(matchesSelfChatTrigger(text, nora)).toBe(true);
   });
@@ -47,6 +52,9 @@ describe("matchesSelfChatTrigger", () => {
     "hey",
     "yes abcde",
     "/new",
+    "Nora's birthday ideas",
+    "nora.txt backup",
+    "nora-adjacent thoughts",
   ])("does not match %p", (text) => {
     expect(matchesSelfChatTrigger(text, nora)).toBe(false);
   });
@@ -57,6 +65,16 @@ describe("matchesSelfChatTrigger", () => {
     expect(matchesSelfChatTrigger("claude run it", trigger)).toBe(false);
     // The opener is part of this trigger, so it cannot also be skipped.
     expect(matchesSelfChatTrigger("hey hey claude", trigger)).toBe(false);
+  });
+
+  test("combining marks stay inside their word", () => {
+    const hindi = parseSelfChatTrigger("नोरा")!;
+    expect(hindi).toEqual(["नोरा"]);
+    expect(matchesSelfChatTrigger("नोरा, फोन करो", hindi)).toBe(true);
+    expect(matchesSelfChatTrigger("नीरा को फोन करो", hindi)).toBe(false);
+    // "Zoë" typed decomposed (e + combining diaeresis) is the same word.
+    const zoe = parseSelfChatTrigger("Zoë")!;
+    expect(matchesSelfChatTrigger("Zoe\u0308, wake up", zoe)).toBe(true);
   });
 
   test("letters in other scripts are words too", () => {

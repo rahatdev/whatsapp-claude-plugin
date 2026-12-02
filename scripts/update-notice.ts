@@ -61,6 +61,7 @@ if (!isStaticMode()) {
       notes: [
         'Linked device: what you send in "Message yourself" now reaches Claude, typed or as a voice note.',
         "WHATSAPP_SELF_CHAT_TRIGGER=nora: only self-chat messages that start with the word reach Claude.",
+        "A session can no longer approve its own permission request by reacting to it.",
       ],
     },
     {

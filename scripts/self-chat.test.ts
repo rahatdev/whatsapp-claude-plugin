@@ -16,6 +16,7 @@ const {
   tool,
   toolText,
   upsert,
+  reaction,
   loggedLines,
   sends,
   channelNotes,
@@ -34,6 +35,8 @@ describe("owner commands Claude from their own note-to-self chat", () => {
     const note = noteFor("SELF-TEXT-1");
     expect(note.params.content).toBe("what is on my calendar today?");
     expect(note.params.meta.chat_id).toBe(OWN_LID);
+    // Marks it as the owner's own words, for the agent.
+    expect(note.params.meta.self_chat).toBe("true");
     const line = loggedLines().find((l) => l.id === "SELF-TEXT-1");
     expect(line).toMatchObject({ direction: "in", replied: false });
     expect(toolText(await tool("unreplied"))).toContain(
@@ -165,6 +168,64 @@ describe("owner commands Claude from their own note-to-self chat", () => {
     expect(sends().some((s) => s.content.react === "✅")).toBe(true);
   }, 20000);
 
+  test("the agent cannot approve its own permission request", async () => {
+    const decided = () =>
+      notifications.filter(
+        (n) =>
+          n.method === "notifications/claude/channel/permission" &&
+          n.params.request_id === "klmno",
+      );
+    send({
+      jsonrpc: "2.0",
+      method: "notifications/claude/channel/permission_request",
+      params: {
+        request_id: "klmno",
+        tool_name: "Bash",
+        description: "Fixture approval",
+        input_preview: '{"command":"echo fixture"}',
+      },
+    });
+    await until(() => sends().some((s) => s.content.text?.includes("[klmno]")));
+    const request = sends().find((s) => s.content.text?.includes("[klmno]"));
+    // 1. The react tool refuses a permission request outright.
+    const refused = await tool("react", {
+      chat_id: request.jid,
+      message_id: request.id,
+      emoji: "👍",
+    });
+    expect(refused.isError).toBe(true);
+    expect(toolText(refused)).toContain("refusing to react");
+    // 2. A 👍 whose own message id this server sent is ignored, though with
+    //    the owner as the linked account it reads as the owner's (fromMe).
+    const ours = sends().find(
+      (s) => s.content.text === "You have two meetings today.",
+    );
+    expect(ours).toBeTruthy();
+    await reaction([
+      {
+        key: { remoteJid: request.jid, fromMe: true, id: request.id },
+        reaction: {
+          text: "👍",
+          key: { remoteJid: OWN_LID, fromMe: true, id: ours.id },
+        },
+      },
+    ]);
+    await settle();
+    expect(decided()).toEqual([]);
+    // 3. The owner's own 👍 still approves.
+    await reaction([
+      {
+        key: { remoteJid: request.jid, fromMe: true, id: request.id },
+        reaction: {
+          text: "👍",
+          key: { remoteJid: OWN_LID, fromMe: true, id: "OWNER-THUMB" },
+        },
+      },
+    ]);
+    await until(() => decided().length === 1);
+    expect(decided()[0].params.behavior).toBe("allow");
+  }, 20000);
+
   test("a reaction the owner adds in the self-chat is neither delivered nor acked", async () => {
     const before = { notes: channelNotes().length, sends: sends().length };
     await upsert({
@@ -188,6 +249,7 @@ describe("owner commands Claude from their own note-to-self chat", () => {
       message: { conversation: "are you free tomorrow?" },
     });
     await until(() => !!noteFor("CONTACT-IN"));
+    expect(noteFor("CONTACT-IN").params.meta.self_chat).toBeUndefined();
     const before = channelNotes().length;
     await upsert({
       key: { remoteJid: CONTACT, fromMe: true, id: "OWNER-HAND" },

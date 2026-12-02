@@ -119,6 +119,8 @@ When the linked device is your own number, your "Message yourself" chat (note-to
 Anything you type there, and any voice note you record there, reaches Claude like a message from an allowlisted contact: it is logged, counted in `unreplied`, and pushed into the session.
 Voice notes are transcribed the same way as everyone else's (see [Voice transcription](./README.md#voice-transcription-optional)); if transcription fails or is not set up, the note arrives as an attachment Claude can fetch with `download_attachment`.
 Claude's replies land in the same chat, and the server never treats them as new messages from you.
+These messages carry `self_chat="true"`, so the session knows they are your own words rather than a contact's.
+A session cannot answer its own permission request there: the `react` tool refuses a permission request, and a reaction the server itself sent never counts as yours.
 A `yes <code>` or `no <code>` typed there still answers a pending permission request first, and is not passed on as chat.
 Your own reactions in that chat (a 👍 on a permission request, say) are not delivered.
 This needs your own number on the allowlist, which pairing does for you; with `dmPolicy` set to `disabled`, the chat is ignored like every other DM.
@@ -133,9 +135,10 @@ WHATSAPP_SELF_CHAT_TRIGGER=nora
 ```
 
 Put it in `~/.whatsapp-channel/.env` (or the environment) and restart the sessions; the server reads it once, at startup, and the session holding the connection is the one whose value counts.
+`diag.log` says at startup which words it is waiting for; the `.env` file has no comments after a value, so `nora # assistant` would need all three words.
 With it set, a message reaches Claude only when its text, or a voice note's transcript, starts with the word.
 Case and punctuation do not matter, and one opener such as "hey", "hi" or "ok" may come first, so `Nora, check the build`, `hey nora check the build` and `#nora check the build` all count.
-It has to be the whole word at the start: `Noranda shares` and `ask nora later` do not.
+It has to be the whole word at the start: `Noranda shares`, `Nora's birthday` and `ask nora later` do not.
 The message reaches Claude as you wrote it, word included.
 
 Everything else you send there is a note to self: it is logged as your own line, so `catch_up` shows it, but Claude is not notified, it is not counted in `unreplied`, and it gets no ack reaction or "typing…".
@@ -143,6 +146,7 @@ A note never marks a command that is still waiting as answered.
 In particular:
 
 - A voice note is transcribed first to look for the word, and a voice note without it is kept as a note with its transcript.
+  So every voice note you record there is transcribed, including with a cloud provider (Groq, OpenAI) if that is what you set up.
 - A voice note that cannot be transcribed is not delivered while a trigger is set (it is logged as a note with the voice attached, and `diag.log` says why).
 - A voice note from the backlog replayed after a reconnect is never transcribed, so it is always a note.
 - A photo, document or video counts only if its caption starts with the word.

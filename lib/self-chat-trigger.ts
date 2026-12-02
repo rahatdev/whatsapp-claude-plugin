@@ -10,11 +10,25 @@
 // the opener has to be allowed rather than the user having to avoid it.
 const OPENERS = new Set(["hey", "hi", "hello", "ok", "okay", "yo"]);
 
-// Words, case-folded: runs of letters and digits in any script. Everything
-// else (punctuation, "#", "@", emoji, whitespace) only separates words, which
-// is what makes "Nora," / "#nora" / "@Nora!" the same as "nora".
+// Characters that render as nothing and would split or hide a word.
+const INVISIBLE = /[­​-‏⁠﻿]/g;
+
+// A word is a run of letters (with their combining marks, so Indic and
+// decomposed accents stay whole) and digits in any script. An apostrophe,
+// dot or hyphen BETWEEN two such runs is part of the word, so "Nora's" and
+// "nora.txt" are their own words and never read as "nora"; anywhere else
+// (punctuation, "#", "@", emoji, whitespace) it only separates words, which
+// is what makes "Nora," / "#nora" / "@Nora!" / "Nora." the same as "nora".
+const WORD = /[\p{L}\p{M}\p{N}]+(?:['’.\-][\p{L}\p{M}\p{N}]+)*/gu;
+
+// NFKC folds fullwidth letters and composes "Zoë" typed as two code points;
+// toLowerCase (not toLocaleLowerCase) so the host's locale cannot change
+// what matches.
 function words(text: string): string[] {
-  return text.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  return (
+    text.normalize("NFKC").replace(INVISIBLE, "").toLowerCase().match(WORD) ??
+    []
+  );
 }
 
 /** The configured trigger as words, or null when unset. An empty value, or
@@ -28,9 +42,10 @@ export function parseSelfChatTrigger(raw: string | undefined): string[] | null {
 }
 
 /** Whether `text` starts with the trigger, as whole words. "Nora, check the
- *  build" and "hey nora check the build" match "nora"; "Noranda" and "ask
- *  nora" do not. One opener word ("hey") may come first, unless the trigger
- *  itself starts with it, in which case it must be spelled out in full. */
+ *  build" and "hey nora check the build" match "nora"; "Noranda", "Nora's
+ *  birthday" and "ask nora" do not. One opener word ("hey") may come first,
+ *  unless the trigger itself starts with it, in which case it must be
+ *  spelled out in full. */
 export function matchesSelfChatTrigger(
   text: string,
   trigger: readonly string[],

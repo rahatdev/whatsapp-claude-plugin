@@ -115,8 +115,11 @@ describe("self-chat trigger word (WHATSAPP_SELF_CHAT_TRIGGER)", () => {
     expect(noteFor("TRIG-VOICE-YES").params.content).toBe(
       "[Voice message] Nora. Remind me to call the bank.",
     );
+    // Its own ack, by the id it reacts to: an earlier test acked a text.
     await until(() =>
-      sends().some((s) => s.content.react === "👀" && s.jid === OWN_LID),
+      sends().some(
+        (s) => s.content.react === "👀" && s.content.to === "TRIG-VOICE-YES",
+      ),
     );
   }, 20000);
 
@@ -149,6 +152,67 @@ describe("self-chat trigger word (WHATSAPP_SELF_CHAT_TRIGGER)", () => {
     const diag = join(stateDir(), "diag.log");
     expect(existsSync(diag) && readFileSync(diag, "utf8")).toContain(
       "self-chat voice note not delivered: transcription failed",
+    );
+  }, 20000);
+
+  test("a voice note whose download fails is not delivered either", async () => {
+    const before = { notes: channelNotes().length, sends: sends().length };
+    await upsert(voice("TRIG-VOICE-NODL", "nora NODOWNLOAD do the thing"));
+    await until(() => !!ownerNote("TRIG-VOICE-NODL"));
+    await settle();
+    expect(channelNotes().length).toBe(before.notes);
+    expect(sentSince(before.sends)).toEqual([]);
+    expect(ownerNote("TRIG-VOICE-NODL")).toMatchObject({
+      attachment_kind: "voice",
+    });
+  }, 20000);
+
+  test("a photo whose caption starts with the word is delivered", async () => {
+    await upsert({
+      key: { remoteJid: OWN_LID, fromMe: true, id: "TRIG-PHOTO-CAPTION" },
+      message: {
+        imageMessage: {
+          mimetype: "image/jpeg",
+          url: "whiteboard",
+          caption: "nora, file this whiteboard",
+        },
+      },
+    });
+    await until(() => !!noteFor("TRIG-PHOTO-CAPTION"));
+    expect(noteFor("TRIG-PHOTO-CAPTION").params.content).toBe(
+      "nora, file this whiteboard",
+    );
+    expect(noteFor("TRIG-PHOTO-CAPTION").params.meta.image_path).toBeTruthy();
+  }, 20000);
+
+  test("a permission reply in a disappearing-messages chat needs no word either", async () => {
+    send({
+      jsonrpc: "2.0",
+      method: "notifications/claude/channel/permission_request",
+      params: {
+        request_id: "pqrst",
+        tool_name: "Bash",
+        description: "Fixture approval",
+        input_preview: '{"command":"echo fixture"}',
+      },
+    });
+    await until(() => sends().some((s) => s.content.text?.includes("[pqrst]")));
+    await upsert({
+      key: { remoteJid: OWN_LID, fromMe: true, id: "TRIG-YES-EPHEMERAL" },
+      message: {
+        ephemeralMessage: { message: { conversation: "yes pqrst" } },
+      },
+    });
+    await until(() =>
+      notifications.some(
+        (n) =>
+          n.method === "notifications/claude/channel/permission" &&
+          n.params.request_id === "pqrst" &&
+          n.params.behavior === "allow",
+      ),
+    );
+    expect(loggedLines().some((l) => l.id === "TRIG-YES-EPHEMERAL")).toBe(
+      false,
     );
   }, 20000);
 

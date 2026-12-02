@@ -1142,6 +1142,17 @@ async function becomePrimary(): Promise<void> {
   // mentioned. Empty when the variable was unset or taken as given.
   if (TTL_NOTE) logDiag(`${LOG_PREFIX}: ${TTL_NOTE}\n`);
   if (TYPING_NOTE) logDiag(`${LOG_PREFIX}: ${TYPING_NOTE}\n`);
+  // Said out loud, because a wrong value fails silently: every self-chat
+  // message just becomes a note. The .env loader keeps inline "# ..." text,
+  // so `nora # assistant` would need all three words.
+  if (process.env.WHATSAPP_SELF_CHAT_TRIGGER !== undefined)
+    logDiag(
+      `${LOG_PREFIX}: ${
+        SELF_CHAT_TRIGGER
+          ? `self-chat trigger: messages must start with "${SELF_CHAT_TRIGGER.join(" ")}"`
+          : "WHATSAPP_SELF_CHAT_TRIGGER has no letters or digits; ignored, every self-chat message goes to Claude"
+      }\n`,
+    );
   setInterval(pruneMessageLog, 60 * 60 * 1000).unref();
   // A promoted secondary loaded sent.jsonl at ITS boot; the primary it is
   // replacing kept appending since. Re-read (pruneMessageLog -> pruneSentLog)
@@ -3162,6 +3173,8 @@ const mcp = new Server(
         : []),
       'Messages from WhatsApp arrive as <channel source="whatsapp" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached. If the tag has attachment_file_id, call download_attachment with that file_id to fetch the file, then Read the returned path. Reply with the reply tool — pass chat_id back. Use reply_to (set to a message_id) only when replying to an earlier message; the latest message doesn\'t need a quote-reply, omit reply_to for normal responses.',
       "",
+      'A tag with self_chat="true" is the account owner writing in their own "Message yourself" chat from their own phone: they are talking to you directly, not passing on someone else\'s message. A plain note to self that asks nothing needs no reply. If it asks for work that belongs to another session, or to a new one, and you have tools to hand work to a session or start one, you may use them; then say in that chat what you did.',
+      "",
       'reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions. WhatsApp supports any emoji for reactions (no whitelist restriction).',
       "",
       "On session start, call the status tool immediately to check connection state and show the pairing code if the device is not yet paired. Then call the catch_up tool with NO arguments: it returns how many messages are waiting per chat (with an @ where a mention-gated group addressed you) and the open tasks from tasks.md - counts only, no message text and no chat_id. To read or answer one of them, call catch_up again with `chat` set to that name; that view carries the chat_id, which is what reply needs. Do NOT call unreplied to open a session - it returns the full text of everything outstanding, which is what counts-only exists to avoid; it is there for when you actually want that dump. Resume any open tasks.",
@@ -4189,6 +4202,15 @@ const handleToolCall = async (
       case "react": {
         assertAllowedChat(args.chat_id as string);
         if (!sock) throw new Error("WhatsApp not connected");
+        // A permission request is answered by the owner, never by the agent
+        // it asks for. When the owner IS the linked account, a 👍 the agent
+        // puts on the request comes back as the owner's own reaction, so
+        // without this the agent could approve itself. The reaction handler
+        // also ignores this server's own sends; this refuses it up front.
+        if (permissionMessageMap.has(args.message_id as string))
+          throw new Error(
+            "refusing to react to a permission request: only the owner answers those",
+          );
         const key = lookupKey(
           args.chat_id as string,
           args.message_id as string,
@@ -5327,7 +5349,10 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
       tryClaimPermissionReply(
         msg,
         msg.key.remoteJid ?? "",
-        extractText(msg.message),
+        // Unwrapped first: in a chat with disappearing messages the text sits
+        // inside ephemeralMessage, and with a trigger set nothing claims it
+        // again further down (a "yes <id>" is not the trigger word).
+        extractText(normalizeMessageContent(msg.message) ?? msg.message),
       )
     )
       return;
@@ -5716,6 +5741,14 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   // Resolve group name for context isolation
   const groupName = isGroup ? await resolveGroupName(remoteJid) : undefined;
 
+  // A self-chat message is delivered once per id (see the fromMe branch), and
+  // transcribing a voice note can take minutes: a second copy of the same id
+  // may have been delivered in the meantime.
+  if (selfChat && messageId && messageAlreadyLogged(messageId)) {
+    if (typingRoutable && !typingWasUp) typing.stop(remoteJid);
+    return;
+  }
+
   // Persist message to disk for crash recovery
   persistMessage({
     id: messageId,
@@ -5748,6 +5781,7 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
       user_phone: senderPhone,
       ts: new Date(timestamp * 1000).toISOString(),
       ...(ACCOUNT_NAME ? { account: ACCOUNT_NAME } : {}),
+      ...(selfChat ? { self_chat: "true" } : {}),
       ...(isGroup
         ? {
             chat_type: "group",
@@ -6003,6 +6037,18 @@ async function handlePermissionReactions(
     const isApprove = ["👍", "✅", "👌", "🆗"].includes(emoji);
     const isDeny = ["👎", "❌", "🚫", "✋"].includes(emoji);
     if (!isApprove && !isDeny) continue;
+    // A reaction this server sent (the react tool, an ack) is the agent's,
+    // not the owner's, however its key reads: with the owner as the linked
+    // account every reaction in their chat is fromMe. Without this an agent
+    // could approve its own request with a 👍. reaction.key is the reaction
+    // message's own key (Baileys process-message), whose id sendTracked
+    // recorded before sending.
+    if (wasSentByServer(reaction.key?.id)) {
+      logDiag(
+        `${LOG_PREFIX}: ignored permission reaction sent by this server\n`,
+      );
+      continue;
+    }
     const reactorJid =
       reaction.key?.participant ?? reaction.key?.remoteJid ?? "";
     // Same normalizing comparison claimPermission uses, for the same
