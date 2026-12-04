@@ -150,6 +150,7 @@ import {
   parseSelfChatTrigger,
 } from "./lib/self-chat-trigger";
 import { ackStatusStanzas } from "./lib/status-ack";
+import { PermissionHold, permissionHoldMs } from "./lib/permission-hold";
 import {
   contactName,
   hasSavedName,
@@ -3312,6 +3313,11 @@ const permissionMessageMap = new Map<
   { requestId: string; chatId: string }
 >(); // messageId → the request and who was asked
 
+// Requests waiting to be relayed (WHATSAPP_PERMISSION_HOLD_MS, default 3s).
+const permissionHold = new PermissionHold(
+  permissionHoldMs(process.env.WHATSAPP_PERMISSION_HOLD_MS),
+);
+
 // Was this request id one we asked about, and did the answer come back from
 // the chat we asked? Claims it if so, so a repeated reply is treated as
 // ordinary chat. An id that matches but arrived from the wrong chat is NOT
@@ -3421,49 +3427,66 @@ mcp.setNotificationHandler(
   }),
   async ({ params }) => {
     const { request_id, tool_name, description, input_preview } = params;
-    const access = loadAccess();
-    const preview = formatPermissionPreview(tool_name, input_preview);
-    const text =
-      `\u{1F510} *Permission request* [${request_id}]\n` +
-      `*${tool_name}*: ${description}\n\n` +
-      `${preview}\n\n` +
-      `👍 react or "yes ${request_id}" to allow\n` +
-      `👎 react or "no ${request_id}" to deny`;
-    const owner = permissionTarget(access);
-    if (sock && owner) {
-      // sendTracked: in the note-to-self setup this lands in the owner's own
-      // chat, where an echo not recognised as ours would reach Claude as the
-      // owner's message.
-      const sent = await sendTracked(owner, { text }).catch((e) => {
-        logDiag(`permission_request send to ${maskJid(owner)} failed: ${e}\n`);
-        return undefined;
-      });
-      if (sent?.key?.id) {
-        // No expiry: Claude Code waits on a permission request indefinitely,
-        // so a "yes <id>" must be honoured whenever it arrives. The entry is
-        // removed when claimed; an unanswered one costs a few bytes.
-        permissionMessageMap.set(sent.key.id, {
-          requestId: request_id,
-          chatId: owner,
-        });
-      }
-    } else {
-      // Fail closed, but SAY SO: permissionTarget returns nothing when the
-      // stored owner was revoked and the linked account is not yet known
-      // (before the first `open`), or when the allowlist is empty. And with
-      // no socket - a secondary terminal, or before the connection opens -
-      // there is nobody to send it through. Silently dropping either leaves
-      // Claude Code waiting on an approval nobody was sent.
-      logDiag(
-        `permission_request ${request_id} not sent: ${
-          owner
-            ? "this terminal has no WhatsApp connection (secondary, or not connected yet) - answer it in the terminal"
-            : "no recipient (owner revoked and not connected yet, or empty allowlist)"
-        }\n`,
+    // Held a moment, and dropped if the tool runs meanwhile: then a hook or
+    // the terminal approved it, and the card would only be noise. See
+    // lib/permission-hold.ts. Every request still reaches relayPermission
+    // unless its own call ran, so nothing waiting on WhatsApp is lost.
+    permissionHold.hold(request_id, tool_name, input_preview, () => {
+      relayPermission(request_id, tool_name, description, input_preview).catch(
+        (e) => logDiag(`permission_request ${request_id} relay failed: ${e}\n`),
       );
-    }
+    });
   },
 );
+
+async function relayPermission(
+  request_id: string,
+  tool_name: string,
+  description: string,
+  input_preview: string,
+): Promise<void> {
+  const access = loadAccess();
+  const preview = formatPermissionPreview(tool_name, input_preview);
+  const text =
+    `\u{1F510} *Permission request* [${request_id}]\n` +
+    `*${tool_name}*: ${description}\n\n` +
+    `${preview}\n\n` +
+    `👍 react or "yes ${request_id}" to allow\n` +
+    `👎 react or "no ${request_id}" to deny`;
+  const owner = permissionTarget(access);
+  if (sock && owner) {
+    // sendTracked: in the note-to-self setup this lands in the owner's own
+    // chat, where an echo not recognised as ours would reach Claude as the
+    // owner's message.
+    const sent = await sendTracked(owner, { text }).catch((e) => {
+      logDiag(`permission_request send to ${maskJid(owner)} failed: ${e}\n`);
+      return undefined;
+    });
+    if (sent?.key?.id) {
+      // No expiry: Claude Code waits on a permission request indefinitely,
+      // so a "yes <id>" must be honoured whenever it arrives. The entry is
+      // removed when claimed; an unanswered one costs a few bytes.
+      permissionMessageMap.set(sent.key.id, {
+        requestId: request_id,
+        chatId: owner,
+      });
+    }
+  } else {
+    // Fail closed, but SAY SO: permissionTarget returns nothing when the
+    // stored owner was revoked and the linked account is not yet known
+    // (before the first `open`), or when the allowlist is empty. And with
+    // no socket - a secondary terminal, or before the connection opens -
+    // there is nobody to send it through. Silently dropping either leaves
+    // Claude Code waiting on an approval nobody was sent.
+    logDiag(
+      `permission_request ${request_id} not sent: ${
+        owner
+          ? "this terminal has no WhatsApp connection (secondary, or not connected yet) - answer it in the terminal"
+          : "no recipient (owner revoked and not connected yet, or empty allowlist)"
+      }\n`,
+    );
+  }
+}
 
 // ─── Tools ─────────────────────────────────────────────────────────────
 
@@ -4706,6 +4729,17 @@ const handleToolCall = async (
 // life of the process - see handleToolCall.
 const stdioSeen = new Set<string>();
 mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
+  // This call may be the answer to a held permission request (it ran, so it
+  // was approved): that request's card is not sent.
+  const answered = permissionHold.toolRan(
+    req.params.name,
+    req.params.arguments,
+  );
+  if (answered) {
+    logDiag(
+      `permission_request ${answered} approved before relaying; not sent\n`,
+    );
+  }
   // No live connection and nothing to relay to — answer immediately
   // with today's stub text instead of letting the call queue on a dead
   // socket. Same shape the startup stub used to return (no isError, no
