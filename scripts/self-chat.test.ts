@@ -226,6 +226,45 @@ describe("owner commands Claude from their own note-to-self chat", () => {
     expect(decided()[0].params.behavior).toBe("allow");
   }, 20000);
 
+  // Claude Code relays a permission request while a hook may approve it at
+  // once (Flightdeck approves a session's replies to the owner's own chat).
+  // The card waits a moment; the call running meanwhile means it was
+  // approved, and the phone is not asked about a reply already sent.
+  const replyRequest = (request_id: string, chat_id: string) =>
+    send({
+      jsonrpc: "2.0",
+      method: "notifications/claude/channel/permission_request",
+      params: {
+        request_id,
+        tool_name: "mcp__plugin_whatsapp-channel_whatsapp__reply",
+        description: "Reply on WhatsApp.",
+        input_preview: `{ "chat_id": "${chat_id}", "text": "Visa: 2 sessions, not really mergeable as-is (different re`,
+      },
+    });
+  const cardFor = (id: string) =>
+    sends().find((s) => s.content.text?.includes(`[${id}]`));
+
+  test("a reply approved by a hook before the card goes out is never relayed", async () => {
+    replyRequest("hookd", OWN_LID);
+    const result = await tool("reply", {
+      chat_id: OWN_LID,
+      text: "Visa: 2 sessions, not really mergeable as-is.",
+    });
+    expect(result.isError).toBeFalsy();
+    await new Promise((r) => setTimeout(r, 4000));
+    expect(cardFor("hookd")).toBeUndefined();
+  }, 20000);
+
+  test("a request nobody answers here still reaches the phone, after the hold", async () => {
+    replyRequest("waitd", CONTACT);
+    // A reply to another chat is a different call, not this one approved.
+    await tool("reply", { chat_id: OWN_LID, text: "unrelated note" });
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(cardFor("waitd")).toBeUndefined();
+    await until(() => !!cardFor("waitd"));
+    expect(cardFor("waitd").jid).toBe(OWN_PHONE);
+  }, 20000);
+
   test("a reaction the owner adds in the self-chat is neither delivered nor acked", async () => {
     const before = { notes: channelNotes().length, sends: sends().length };
     await upsert({

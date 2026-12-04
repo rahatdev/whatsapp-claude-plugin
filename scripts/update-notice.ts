@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.35.2",
+      notes: [
+        "Permission cards wait 3s and are skipped when a hook or the desk already approved the call.",
+      ],
+    },
+    {
       version: "0.35.1",
       notes: [
         "Fix: live messages stopped arriving (WhatsApp held them behind unacked status updates).",

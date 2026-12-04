@@ -183,6 +183,10 @@ Leave the setting out (the default) and everything you send there goes to Claude
 
 When Claude needs to run a tool that requires approval and no one is at the terminal, the request is forwarded to all allowlisted WhatsApp contacts. Reply `yes <code>` or `no <code>` from WhatsApp to approve or deny.
 
+A request waits 3 seconds before it is sent.
+If the tool runs in that time, because a hook or the terminal approved it, no card is sent.
+Set `WHATSAPP_PERMISSION_HOLD_MS` to change the wait (0 sends at once, as before 0.35.2).
+
 ## Access control
 
 See **[ACCESS.md](./ACCESS.md)** for DM policies, groups, mention detection, delivery config, skill commands, and the `access.json` schema.
