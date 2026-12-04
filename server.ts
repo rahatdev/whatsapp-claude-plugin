@@ -149,6 +149,7 @@ import {
   matchesSelfChatTrigger,
   parseSelfChatTrigger,
 } from "./lib/self-chat-trigger";
+import { ackStatusStanzas } from "./lib/status-ack";
 import {
   contactName,
   hasSavedName,
@@ -6216,6 +6217,13 @@ async function connectWhatsApp(): Promise<void> {
     syncFullHistory: false,
     markOnlineOnConnect: false,
   });
+
+  // Before anything else, and before any await: an unacked <status> stanza
+  // makes WhatsApp hold back every live message to this device (see
+  // lib/status-ack.ts). One listener per socket; a reconnect makes a new one.
+  ackStatusStanzas(baileysSock, (err) =>
+    logDiag(`${LOG_PREFIX}: failed to ack a status stanza: ${err}\n`),
+  );
 
   sock = baileysSock;
   baileysSock.ev.on("creds.update", saveCreds);

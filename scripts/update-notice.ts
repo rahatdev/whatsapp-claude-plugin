@@ -57,6 +57,12 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.35.1",
+      notes: [
+        "Fix: live messages stopped arriving (WhatsApp held them behind unacked status updates).",
+      ],
+    },
+    {
       version: "0.35.0",
       notes: [
         "WHATSAPP_SELF_CHAT_SESSION=nora: only that session is handed your own chat; others leave it.",
