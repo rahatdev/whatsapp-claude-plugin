@@ -75,6 +75,61 @@ Each enabled group gets a config directory at `~/.whatsapp-channel/groups/<group
 
 Created automatically when a group is added. Edit `config.md` to customize Claude's behavior per group. View or clear with `/whatsapp-channel:access group config <jid>` and `/whatsapp-channel:access group memory <jid>`.
 
+### One group for one session
+
+Every session on a machine shares the one WhatsApp connection, so each of them is handed every group's messages.
+A program that runs several sessions can tie a group to one of them instead.
+It writes a small JSON file and starts each session with two variables:
+
+| Variable               | What it is                                                                                                     |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `WHATSAPP_ROUTES_FILE` | Absolute path of the file. The plugin reads it and never writes it.                                            |
+| `WHATSAPP_SESSION_ID`  | This session's own id, as the file uses it. Read from the session's environment only, never from the `.env`. |
+
+```json
+{
+  "version": 1,
+  "routes": {
+    "120363000000000001@g.us": {
+      "session": "session-1",
+      "name": "Studio",
+      "files": "/Users/me/Shared/studio"
+    }
+  }
+}
+```
+
+- `session`: the one session that is handed this group's messages. `null` means its owner is not running: nobody is handed them, and they wait.
+- `name`: what to call the owner when another session asks about the group.
+- `files`: the only folder a file may be sent to this group from, at any depth. Left out, no file may be sent there.
+
+What holds for a tied group:
+
+- **Its messages reach its session alone.** That covers everything that comes out of a chat: messages, edits, photos, voice notes once transcribed, poll votes, `/new` and the group's cron jobs.
+- **Other sessions learn two things about it**: whose it is and how many messages wait. `catch_up`, `unreplied`, `wait_for_messages`, `download_attachment` and `group_roster` give them no text, no sender and no media. They can still write there; that does not mark the group's messages as answered.
+- **Files leave from its folder only**, whichever session sends them. The file that is checked is the file that is read. A link out of the folder is refused, so is a hard link, and so is anything in the channel's own directory, `inbox/` included. With [`WHATSAPP_ATTACH_DIRS`](./USAGE.md#restricting-which-files-can-be-attached) set, both rules apply.
+- **`reply_to`, `react` and `edit_message` cannot point across its wall**, at a message from another chat or from another chat at one of its own.
+- **Nobody in a group can answer a permission request**, or change any of this from the chat.
+- With its session away nothing in the group looks picked up: no ack reaction and no "typing…". A cron job due then is skipped, and `diag.log` says so.
+
+The file is read again whenever it changed, at every message and every tool call, so a change needs no restart.
+Replace it whole (write beside it, then rename).
+When it cannot be read or makes no sense, the last good version stays in force.
+If no good version has been read since the session holding the connection started, it cannot be known which groups are tied, so **every group is held back** until the file can be read; direct messages are not affected.
+Nothing is lost: what is held back is logged, and waits.
+So write the file, even with empty `routes`, before you name it to a session.
+An entry whose value makes no sense ties its group to nobody rather than to everybody.
+
+The session that holds the WhatsApp connection enforces all this for every session on it, those that were given neither variable included.
+Restart every session on the account when you update to 0.36.0, the one holding the connection first: an older one holds nothing back.
+Until then a newer session refuses the calls the older one could not check.
+
+Two things it does not do.
+It is not a wall between sessions that can read each other's files: `messages.jsonl`, `inbox/` and the group's folder are plain files of your user.
+And it cannot stop a session that may write into `files` from copying something into it.
+
+With neither variable set, nothing changes.
+
 ### LID identifiers
 
 Baileys 7 uses LID (Local Identifier) format alongside phone JIDs. The same person may appear as both `16024101202@s.whatsapp.net` and `21737517412478@lid`. The server maintains a mapping at `~/.whatsapp-channel/lid-map.json` and resolves both formats automatically. Both work in allowlists.

@@ -42,6 +42,14 @@ describe("formatGroupList", () => {
     expect(out).not.toMatch(/[<>;]/);
   });
 
+  test("a group that belongs to another session says so", () => {
+    const id = "120363000000000003@g.us";
+    const out = formatGroupList(groups, { [id]: {} }, (g) =>
+      g === id ? "belongs to Studio" : undefined,
+    );
+    expect(out).toContain(`(no name)  (belongs to Studio)\n    ${id}`);
+  });
+
   test("no groups at all", () => {
     expect(formatGroupList([], {})).toBe("This account is not in any groups.");
   });

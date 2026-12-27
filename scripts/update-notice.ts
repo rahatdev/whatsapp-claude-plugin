@@ -57,6 +57,14 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.36.0",
+      notes: [
+        "One WhatsApp group can belong to one session (WHATSAPP_ROUTES_FILE, see ACCESS.md).",
+        "Files over 16 MB, up to 100 MB, now send as a document (linked device).",
+        "Restart every session on this account, the one holding the connection first.",
+      ],
+    },
+    {
       version: "0.35.2",
       notes: [
         "Permission cards wait 3s and are skipped when a hook or the desk already approved the call.",

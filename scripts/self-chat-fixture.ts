@@ -47,7 +47,7 @@ const BAILEYS = require.resolve("@whiskeysockets/baileys");
 // earliest the real echo can arrive; Baileys' own mutex and event buffer only
 // ever push it later. A fake that emitted later would let an echo whose id
 // was recorded only after the send pass by luck.
-const PRELOAD = `
+export const PRELOAD = `
 import { plugin } from "bun";
 import { appendFileSync } from "node:fs";
 const real = await import(${JSON.stringify(BAILEYS)});
@@ -78,7 +78,21 @@ function makeFakeSocket() {
       // The relay (a socket write, so a macrotask) is awaited before the echo
       // is scheduled, as in Baileys.
       await new Promise((r) => setTimeout(r, 1));
-      appendFileSync(SENT, JSON.stringify({ jid, id, content: "text" in content ? { text: content.text } : "react" in content ? { react: content.react.text, to: content.react.key?.id } : { other: true } }) + "\\n");
+      // Media is read to its end, as Baileys does to encrypt it: a buffer, or a
+      // stream for a large file.
+      const kind = ["document", "video", "image", "audio"].find((k) => k in content);
+      let media;
+      if (kind) {
+        const from = content[kind];
+        let bytes = 0;
+        let head = "";
+        for await (const part of Buffer.isBuffer(from) ? [from] : from.stream) {
+          if (!head) head = part.subarray(0, 40).toString("latin1");
+          bytes += part.length;
+        }
+        media = { kind, bytes, head, streamed: !Buffer.isBuffer(from), fileName: content.fileName, mimetype: content.mimetype };
+      }
+      appendFileSync(SENT, JSON.stringify({ jid, id, ...(options?.quoted ? { quoted: options.quoted.key?.id } : {}), content: "text" in content ? { text: content.text } : "react" in content ? { react: content.react.text, to: content.react.key?.id } : { other: true, ...(media ? { media } : {}) } }) + "\\n");
       // "[early echo]" in the text: the echo is handled before sendMessage
       // even returns, the extreme of the ordering above. Only an id recorded
       // before the send can recognise it.
@@ -97,7 +111,9 @@ function makeFakeSocket() {
     async sendPresenceUpdate(type, jid) {
       appendFileSync(SENT, JSON.stringify({ jid, content: { presence: type } }) + "\\n");
     },
-    async readMessages() {},
+    async readMessages(keys) {
+      appendFileSync(SENT, JSON.stringify({ jid: keys[0]?.remoteJid, content: { read: keys[0]?.id } }) + "\\n");
+    },
     async groupFetchAllParticipating() { return {}; },
     async updateMediaMessage(m) { return m; },
     end() {},
@@ -140,7 +156,8 @@ Bun.serve({
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === "/ready") return new Response(current ? "yes" : "no");
-    const body = await req.json();
+    // Baileys' own reviver: a poll vote's sealed bytes have to arrive as bytes.
+    const body = JSON.parse(await req.text(), real.BufferJSON.reviver);
     if (url.pathname === "/open") current.ev.emit("connection.update", { connection: "open" });
     if (url.pathname === "/upsert") current.ev.emit("messages.upsert", body);
     if (url.pathname === "/reaction") current.ev.emit("messages.reaction", body);
@@ -150,11 +167,12 @@ Bun.serve({
 `;
 
 // Stands in for ~/whisper-transcribe.sh. The audio file holds the fake
-// download's bytes: anything containing FAIL exits non-zero, the rest is
-// "transcribed" by echoing it back verbatim.
-const WHISPER = `#!/bin/sh
+// download's bytes: anything containing FAIL exits non-zero, SLOW takes two
+// seconds, and the rest is "transcribed" by echoing it back verbatim.
+export const WHISPER = `#!/bin/sh
 body=$(cat "$1")
 case "$body" in *FAIL*) echo "model crashed" >&2; exit 1 ;; esac
+case "$body" in *SLOW*) sleep 2 ;; esac
 echo "$body"
 `;
 

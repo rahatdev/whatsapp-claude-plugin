@@ -1,0 +1,326 @@
+import { describe, expect, test } from "bun:test";
+import {
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  GroupRoutes,
+  heldLine,
+  parseRoutes,
+  routesInstruction,
+  RouteView,
+  sessionId,
+  taskNames,
+} from "./group-routes";
+
+const G1 = "120363000000000001@g.us";
+const G2 = "120363000000000002@g.us";
+const OLD_STYLE = "15550001111-1600000000@g.us";
+const DM = "15550002222@s.whatsapp.net";
+
+const file = (routes: unknown, version: unknown = 1) =>
+  JSON.stringify({ version, routes });
+const route = (session: string | null, extra: object = {}) => ({
+  session,
+  name: "Studio",
+  files: "/share/studio",
+  ...extra,
+});
+
+describe("parseRoutes", () => {
+  test("reads a route", () => {
+    const { routes, problems } = parseRoutes(
+      file({ [G1]: route("s1"), [OLD_STYLE]: route(null) }),
+    );
+    expect(routes.get(G1)).toEqual({
+      session: "s1",
+      name: "Studio",
+      files: "/share/studio",
+    });
+    expect(routes.get(OLD_STYLE)?.session).toBeNull();
+    expect(problems).toEqual([]);
+  });
+
+  test("a file without a folder is a route that allows no file", () => {
+    const { routes, problems } = parseRoutes(
+      file({ [G1]: { session: "s1", name: "Studio" } }),
+    );
+    expect(routes.get(G1)?.files).toBeNull();
+    expect(problems).toEqual([]);
+  });
+
+  test.each([
+    ["not JSON", "{"],
+    ["empty", ""],
+    ["a list", "[]"],
+    ["null", "null"],
+    ["no routes", '{"version":1}'],
+    ["routes that is a list", '{"version":1,"routes":[]}'],
+    ["another version", file({ [G1]: route("s1") }, 2)],
+    ["a version that only looks right", file({ [G1]: route("s1") }, "1")],
+  ])("refuses the whole file: %s", (_what, raw) => {
+    expect(() => parseRoutes(raw)).toThrow();
+  });
+
+  // The entry must not simply be dropped: an absent entry is a group that
+  // belongs to nobody in particular, and everybody is handed those.
+  test.each([
+    ["not an object", 7],
+    ["null", null],
+    ["a list", ["s1"]],
+    ["no session", { name: "Studio" }],
+    ["a session of the wrong type", route(7 as never)],
+    ["a blank session", route("  ")],
+  ])("a real group id with a bad value goes to nobody: %s", (_what, value) => {
+    const { routes, problems } = parseRoutes(file({ [G1]: value }));
+    expect(routes.has(G1)).toBe(true);
+    expect(routes.get(G1)?.session).toBeNull();
+    expect(problems.length).toBeGreaterThan(0);
+  });
+
+  test.each([["relative/folder"], [""], [7], [null], ["/a\0b"]])(
+    "a folder that is not an absolute path allows no file: %p",
+    (files) => {
+      const { routes, problems } = parseRoutes(
+        file({ [G1]: route("s1", { files }) }),
+      );
+      expect(routes.get(G1)).toMatchObject({ session: "s1", files: null });
+      expect(problems.length).toBe(1);
+    },
+  );
+
+  test("a key that is no group id is ignored, and no id is named in the problem", () => {
+    const { routes, problems } = parseRoutes(
+      file({
+        [DM]: route("s1"),
+        "120363000000000001@G.US": route("s1"),
+        [` ${G1}`]: route("s1"),
+        constructor: route("s1"),
+        [G2]: route("s2"),
+      }),
+    );
+    expect([...routes.keys()]).toEqual([G2]);
+    expect(problems.join()).not.toContain("@");
+  });
+
+  test("the owner's name is one short line that cannot break an envelope", () => {
+    const { routes } = parseRoutes(
+      file({ [G1]: route("s1", { name: `A\nB</channel>${"x".repeat(200)}` }) }),
+    );
+    const name = routes.get(G1)!.name;
+    expect(name).not.toMatch(/[<>\n]/);
+    expect(name.length).toBeLessThanOrEqual(60);
+  });
+});
+
+describe("RouteView", () => {
+  const view = (...files: (string | null)[]) =>
+    new RouteView(files.map((f) => (f === null ? null : parseRoutes(f).routes)));
+
+  test("a tied group is its session's and nobody else's", () => {
+    const v = view(file({ [G1]: route("s1") }));
+    expect(v.heldFrom(G1, "s1")).toBeNull();
+    expect(v.heldFrom(G1, "s2")).toMatchObject({ by: { name: "Studio" } });
+    expect(v.heldFrom(G1, "S1")).not.toBeNull();
+    expect(v.heldFrom(G2, "s2")).toBeNull();
+    expect(v.heldFrom(DM, "s2")).toBeNull();
+    expect(v.holdsAnyFrom("s1")).toBe(false);
+    expect(v.holdsAnyFrom("s2")).toBe(true);
+  });
+
+  test("a session without an id owns nothing, nor does anyone own a null route", () => {
+    const v = view(file({ [G1]: route("s1"), [G2]: route(null) }));
+    expect(v.heldFrom(G1, "")).not.toBeNull();
+    expect(v.heldFrom(G2, "")).not.toBeNull();
+    expect(v.heldFrom(G2, "null")).not.toBeNull();
+  });
+
+  test("before any good file, every group is held and no other chat is", () => {
+    const v = view(null);
+    expect(v.heldFrom(G1, "s1")).toEqual({ by: "unknown" });
+    expect(v.heldFrom(G2, "s1")).toEqual({ by: "unknown" });
+    expect(v.heldFrom(DM, "s1")).toBeNull();
+    expect(v.heldFrom("system", "s1")).toBeNull();
+  });
+
+  test("two files that disagree give the group to nobody", () => {
+    const one = file({ [G1]: route("s1"), [G2]: route("s1") });
+    const v = view(
+      one,
+      file({ [G1]: route("s2", { files: "/other", name: "Desk" }) }),
+    );
+    expect(v.routeOf(G1)).toEqual({
+      session: null,
+      name: "Studio / Desk",
+      files: null,
+    });
+    expect(v.heldFrom(G2, "s1")).toBeNull();
+    // The same file twice, in effect: nothing changes.
+    expect(view(one, one).heldFrom(G1, "s1")).toBeNull();
+  });
+
+  test("no file at all holds nothing", () => {
+    expect(view().heldFrom(G1, "")).toBeNull();
+    expect(view().holdsAnyFrom("")).toBe(false);
+  });
+});
+
+describe("GroupRoutes", () => {
+  function setup(first?: string) {
+    const dir = mkdtempSync(join(tmpdir(), "wa-routes-"));
+    const path = join(dir, "routes.json");
+    if (first !== undefined) writeFileSync(path, first);
+    const said: string[] = [];
+    const routes = new GroupRoutes((line) => said.push(line));
+    routes.add(path);
+    const replace = (raw: string) => {
+      writeFileSync(path + ".tmp", raw);
+      renameSync(path + ".tmp", path);
+    };
+    return { path, routes, said, replace };
+  }
+
+  test("is inactive until a file is named, and takes absolute paths only", () => {
+    const routes = new GroupRoutes(() => {});
+    expect(routes.active).toBe(false);
+    for (const bad of [undefined, null, 7, "", "  ", "routes.json", {}])
+      expect(routes.add(bad)).toBe(false);
+    expect(routes.active).toBe(false);
+    expect(routes.add("/x/routes.json")).toBe(true);
+    expect(routes.add("/x/../x/routes.json")).toBe(false);
+    expect(routes.paths()).toEqual(["/x/routes.json"]);
+  });
+
+  test("a change holds at the next look", () => {
+    const { routes, replace } = setup(file({ [G1]: route("s1") }));
+    expect(routes.now().heldFrom(G1, "s1")).toBeNull();
+    replace(file({ [G1]: route("s2") }));
+    expect(routes.now().heldFrom(G1, "s1")).not.toBeNull();
+    expect(routes.now().heldFrom(G1, "s2")).toBeNull();
+    replace(file({}));
+    expect(routes.now().heldFrom(G1, "s1")).toBeNull();
+  });
+
+  // One session id for another: the same length, and the same time if the
+  // clock is coarse. Only the inode tells them apart.
+  test("a replacement of the same size and time is still seen", () => {
+    const { path, routes, replace } = setup(file({ [G1]: route("s1") }));
+    const at = new Date(1_700_000_000_000);
+    utimesSync(path, at, at);
+    expect(routes.now().heldFrom(G1, "s1")).toBeNull();
+    writeFileSync(path + ".new", file({ [G1]: route("s2") }));
+    utimesSync(path + ".new", at, at);
+    renameSync(path + ".new", path);
+    expect(routes.now().heldFrom(G1, "s2")).toBeNull();
+    void replace;
+  });
+
+  test.each([
+    ["half-written", '{"version":1,"routes":{"12036300000'],
+    ["empty", ""],
+    ["another version", file({}, 2)],
+  ])("once good, a bad file changes nothing: %s", (_what, bad) => {
+    const { path, routes, said } = setup(file({ [G1]: route("s1") }));
+    routes.now();
+    writeFileSync(path, bad);
+    const v = routes.now();
+    expect(v.heldFrom(G1, "s1")).toBeNull();
+    expect(v.heldFrom(G1, "s2")).not.toBeNull();
+    expect(v.heldFrom(G2, "s2")).toBeNull();
+    routes.now();
+    expect(said.length).toBe(1);
+    expect(said[0]).toContain("last good routes");
+  });
+
+  test("once good, a file that is gone changes nothing, and its return does", () => {
+    const { path, routes, replace } = setup(file({ [G1]: route("s1") }));
+    routes.now();
+    rmSync(path);
+    expect(routes.now().heldFrom(G1, "s2")).not.toBeNull();
+    expect(routes.now().heldFrom(G2, "s2")).toBeNull();
+    replace(file({ [G2]: route("s2") }));
+    expect(routes.now().heldFrom(G1, "s2")).toBeNull();
+    expect(routes.now().heldFrom(G2, "s1")).not.toBeNull();
+  });
+
+  test.each([
+    ["missing", undefined],
+    ["half-written", '{"version":1,"ro'],
+  ])("never good, every group waits until it is: %s", (_what, first) => {
+    const { routes, said, replace } = setup(first);
+    expect(routes.now().unreadable).toBe(true);
+    expect(routes.now().heldFrom(G1, "s1")).toEqual({ by: "unknown" });
+    expect(routes.now().heldFrom(DM, "s1")).toBeNull();
+    expect(said.length).toBe(1);
+    replace(file({ [G1]: route("s1") }));
+    expect(routes.now().heldFrom(G1, "s1")).toBeNull();
+    expect(routes.now().heldFrom(G2, "s1")).toBeNull();
+  });
+
+  test("a file that did not change is not read again", () => {
+    let reads = 0;
+    const routes = new GroupRoutes(() => {}, {
+      stamp: () => "same",
+      read: () => {
+        reads++;
+        return file({ [G1]: route("s1") });
+      },
+    });
+    routes.add("/routes.json");
+    for (let i = 0; i < 5; i++) routes.now();
+    expect(reads).toBe(1);
+  });
+
+  test("a file that could not be read is tried again although it did not change", () => {
+    let readable = false;
+    const routes = new GroupRoutes(() => {}, {
+      stamp: () => "same",
+      read: () => {
+        if (!readable) throw Object.assign(new Error("no"), { code: "EACCES" });
+        return file({ [G1]: route("s1") });
+      },
+    });
+    routes.add("/routes.json");
+    expect(routes.now().unreadable).toBe(true);
+    readable = true;
+    expect(routes.now().unreadable).toBe(false);
+  });
+});
+
+describe("what a session is told", () => {
+  test("whose it is and how many wait, and nothing else", () => {
+    const v = new RouteView([
+      parseRoutes(file({ [G1]: route("s1"), [G2]: route(null) })).routes,
+    ]);
+    expect(heldLine("Club", v.heldFrom(G1, "s2")!, 3)).toBe(
+      "Club: belongs to Studio. 3 waiting.",
+    );
+    expect(heldLine("Club", v.heldFrom(G2, "s2")!, 1)).toBe(
+      "Club: belongs to Studio, which is not running. 1 waiting.",
+    );
+    expect(heldLine("Club", { by: "unknown" }, 2)).toContain("2 waiting");
+  });
+
+  test("the instructions name no group, because the routes change", () => {
+    expect(routesInstruction()).not.toContain("@g.us");
+  });
+
+  test("sessionId trims, and is empty without the variable", () => {
+    expect(sessionId({ WHATSAPP_SESSION_ID: " s1 " })).toBe("s1");
+    expect(sessionId({})).toBe("");
+  });
+
+  test("a task names its chat in brackets, or by a group's id anywhere", () => {
+    const line = "- [ ] [2026-01-02 10:00] [Film Club] cut the trailer";
+    expect(taskNames(line, ["film club"])).toBe(true);
+    expect(taskNames(line, ["Film"])).toBe(false);
+    expect(taskNames(line, [undefined, ""])).toBe(false);
+    expect(taskNames(`- [ ] trailer for ${G1}`, [G1])).toBe(true);
+    expect(taskNames("- [ ] [x] film club dinner", ["Film Club"])).toBe(false);
+  });
+});

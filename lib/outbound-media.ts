@@ -4,8 +4,22 @@
 // their own; the reply handler only reads the file and sends the result.
 
 import { basename, extname } from "node:path";
+import type { Readable } from "node:stream";
 import type { AnyMessageContent } from "@whiskeysockets/baileys";
 import type { ChannelProvider } from "./provider";
+
+const MB = 1024 * 1024;
+// WhatsApp's limit for a photo, video, audio or voice note, and for anything
+// sent through Cloud API here.
+export const MAX_MEDIA_BYTES = 16 * MB;
+// On a linked device a larger file goes as a document, which WhatsApp takes up
+// to 2 GB of. 100 MB is this plugin's own bound: a send is one tool call that
+// lasts as long as the upload does.
+export const MAX_DOCUMENT_BYTES = 100 * MB;
+
+export function maxFileBytes(provider: ChannelProvider): number {
+  return provider === "cloud-api" ? MAX_MEDIA_BYTES : MAX_DOCUMENT_BYTES;
+}
 
 export const PHOTO_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp"]);
 
@@ -44,6 +58,38 @@ export function isOggOpus(media: Buffer): boolean {
     return false;
   const packet = 27 + media[26];
   return media.toString("latin1", packet, packet + 8) === "OpusHead";
+}
+
+// Kinds that go as a photo, video or audio while they are small enough for it.
+// As a document they need their own type, or the phone has nothing to open
+// them with (see mimeForExt).
+const LARGE_MEDIA_TYPES: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".opus": "audio/ogg",
+  ".mp4": "video/mp4",
+  ".m4v": "video/x-m4v",
+  ".mov": "video/quicktime",
+  ".avi": "video/x-msvideo",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+};
+
+/** A file above MAX_MEDIA_BYTES, whatever it is: a document of its own type,
+ *  read from the stream as it is encrypted and uploaded, never held whole. */
+export function largeFileMessage(
+  path: string,
+  stream: Readable,
+): AnyMessageContent {
+  const ext = extname(path).toLowerCase();
+  return {
+    document: { stream },
+    fileName: basename(path),
+    mimetype: LARGE_MEDIA_TYPES[ext] ?? mimeForExt(ext),
+  };
 }
 
 export function fileMessage(
