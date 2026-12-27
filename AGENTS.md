@@ -19,7 +19,7 @@ claude.com/plugins.
   (2 connection payload fields are patched by `patch-baileys.mjs` via postinstall;
   rc12 brought the upstream message-spoofing and Noise initialization fixes; rc14
   is the first release whose spoofing guard still accepts the phone's own sync).
-- **Tests:** there IS a test suite — 47 `*.test.ts` files under `lib/` and
+- **Tests:** there IS a test suite — 48 `*.test.ts` files under `lib/` and
   `scripts/`, run with `bun test`. There is no `test` script in `package.json`;
   `bun test` finds them itself.
 - **Linting:** Trunk (prettier, markdownlint, shellcheck, shfmt, checkov, trufflehog).
@@ -28,7 +28,7 @@ claude.com/plugins.
 ```bash
 bun install     # install deps (postinstall runs patch-baileys.mjs)
 bun server.ts   # run the MCP server
-bun test        # ~130s, spawns real servers — see the warning below
+bun test        # 5-6 min, spawns real servers — see the warning below
 trunk check     # lint
 trunk fmt       # format
 ```

@@ -729,8 +729,7 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
   // authed (never added) is harmless.
   socket.on("close", () => {
     secondarySockets.delete(socket);
-    if (routesNamedBy.delete(socket) && groupRoutes.forgetUnread(namedRoutes()))
-      tellRoutes();
+    if (routesNamedBy.delete(socket)) forgetStrayRoutes();
   });
   socket.on("data", (chunk: string) => {
     if (!authed) {
@@ -744,11 +743,7 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
         }
         authed = true;
         caller = typeof msg.session === "string" ? msg.session.trim() : "";
-        // A session that connects anew may be a new process under its old id,
-        // which has seen nothing yet.
-        seenBy.delete(caller);
-        toldAbout.delete(caller);
-        waitingKey = "";
+        startAfresh(caller);
         learnRoutes(socket, msg.routes);
         // Before the ack, so the secondary knows them by the time it is up. It
         // also tells it that this primary holds groups back at all: an older
@@ -837,9 +832,10 @@ type ChannelParams = {
 // handed it. So a reply there answers only what its sender has seen, and
 // tellWhatWaits says that there is more. Kept while a message is unreplied.
 const seenBy = new Map<string, Set<string>>();
-// Messages handed to nobody, or already told about, for tellWhatWaits.
-const handedToNobody = new Set<string>();
+// For tellWhatWaits: what a tied group's session was told is waiting, and what
+// came in while a group was held back and nobody was there to be handed it.
 const toldAbout = new Map<string, Set<string>>();
+const handedToNobody = new Set<string>();
 
 function noteFor(
   notes: Map<string, Set<string>>,
@@ -850,6 +846,18 @@ function noteFor(
   const known = notes.get(session) ?? new Set<string>();
   for (const id of ids) known.add(id);
   notes.set(session, known);
+}
+
+/** A session says hello. It may be a new process under its old id, which has
+ *  been shown and told nothing yet. Not when another live connection has that
+ *  id, or this process itself: what that one has seen still holds. */
+function startAfresh(session: string): void {
+  if (session === SESSION_ID) return;
+  for (const [s, id] of secondarySockets)
+    if (id === session && !s.destroyed) return;
+  seenBy.delete(session);
+  toldAbout.delete(session);
+  waitingKey = "";
 }
 
 /** Hands one chat's notification to the sessions that may have it. EVERY
@@ -903,13 +911,16 @@ function handOut(
 
 const WAITING_TICK_MS = 5000;
 let waitingKey = "";
+let notices = 0;
 
 /** Tells a session, once and by number only, that messages wait in its group
  *  which it was never handed. Looked at every few seconds rather than at each
  *  event that can cause it: its session coming back, a route that now names
  *  it, a backlog, the connection moving, a routes file that became readable. */
 function tellWhatWaits(): void {
-  if (!groupRoutes.active) return;
+  // Without routes there can still be something to tell: what was held back
+  // until the last routes file was forgotten.
+  if (!groupRoutes.active && handedToNobody.size === 0) return;
   const view = groupRoutes.now();
   const here = new Set([SESSION_ID]);
   for (const [s, session] of secondarySockets)
@@ -933,29 +944,33 @@ function tellWhatWaits(): void {
   for (const ids of [handedToNobody, ...seenBy.values(), ...toldAbout.values()])
     for (const id of ids) if (!live.has(id)) ids.delete(id);
 
-  const unseen = new Map<string, { to: string; ids: string[] }>();
+  const unseen = new Map<string, { to: string | null; ids: string[] }>();
   for (const m of waiting) {
     const route = view.routeOf(m.chat_id);
     if (route === "unknown") continue;
-    // A group that is free again (the file was unreadable, the tie is gone) is
-    // told to everybody, and only of what nobody was handed.
-    if (route === null && !handedToNobody.has(m.id)) continue;
-    const to = route ? route.session : "";
-    if (to === null || (route && !here.has(to))) continue;
-    if (route && seenBy.get(to)?.has(m.id)) continue;
-    if (toldAbout.get(to)?.has(m.id)) continue;
-    const chat = unseen.get(m.chat_id) ?? { to, ids: [] };
+    if (route) {
+      const to = route.session;
+      if (to === null || !here.has(to)) continue;
+      if (seenBy.get(to)?.has(m.id) || toldAbout.get(to)?.has(m.id)) continue;
+    } else if (!handedToNobody.has(m.id)) continue;
+    // `to` null: the group is free again (the file was unreadable, the tie is
+    // gone). Everybody is told, and only of what nobody was handed.
+    const chat = unseen.get(m.chat_id) ?? {
+      to: route ? route.session : null,
+      ids: [],
+    };
     chat.ids.push(m.id);
     unseen.set(m.chat_id, chat);
   }
-  for (const [chat, { to, ids }] of unseen) {
-    noteFor(toldAbout, to, ids);
+  // Told is told only once it has arrived, so the next tick looks again.
+  if (unseen.size > 0) waitingKey = "";
+  for (const [chat, { to, ids }] of unseen)
     handOut(
       {
         content: `[Waiting] ${ids.length} message(s) wait in this group that you may not have been handed. Call catch_up with chat="${chat}" to read them before you answer there.`,
         meta: {
           chat_id: chat,
-          message_id: `waiting-${Date.now()}`,
+          message_id: `waiting-${Date.now()}-${++notices}`,
           user: "WhatsApp Channel",
           user_id: "system",
           ts: new Date().toISOString(),
@@ -963,9 +978,15 @@ function tellWhatWaits(): void {
           group_name: groupNameCache[chat] ?? chat,
         },
       },
-      { everyone: true, what: "waiting notice" },
+      {
+        everyone: true,
+        what: "waiting notice",
+        onHanded: () => {
+          if (to !== null) noteFor(toldAbout, to, ids);
+          else for (const id of ids) handedToNobody.delete(id);
+        },
+      },
     );
-  }
 }
 
 /** Whether any session would be handed this chat's messages right now. False
@@ -986,6 +1007,18 @@ const namedRoutes = () =>
     ...routesNamedBy.values(),
     ...(OWN_ROUTES_FILE ? [OWN_ROUTES_FILE] : []),
   ]);
+
+// How long the sessions of a connection that moved here have to come back. They
+// try every RECONNECT_INTERVAL_MS, so this is several tries for each.
+const ROUTES_RETURN_MS = 10_000;
+let everybodyIsBack = false;
+
+/** Forgets the never-readable files that nobody here names any more. Not before
+ *  the others had time to come back to a new holder of the connection: until
+ *  then "nobody names it" only means that they are still on their way. */
+function forgetStrayRoutes(): void {
+  if (everybodyIsBack && groupRoutes.forgetUnread(namedRoutes())) tellRoutes();
+}
 
 /** A session sharing this connection named a routes file. Everybody on it is
  *  held to that file from here on, those already connected included. */
@@ -1273,6 +1306,9 @@ function connectToPrimary(
                 ...(OWN_ROUTES_FILE ? [OWN_ROUTES_FILE] : []),
               ]),
             );
+            // Read now, not when first asked: should the file go before that
+            // and the connection come here, its groups must still be tied.
+            groupRoutes.now();
           }
           continue;
         }
@@ -1476,7 +1512,16 @@ async function becomePrimary(): Promise<void> {
   pruneMessageLog();
   // Same for polls.json: before the socket opens and replays any votes.
   loadPolls();
+  // Which groups are tied is not known, and was not to whoever held the
+  // connection before: what waits in a group now was handed to nobody.
+  if (groupRoutes.now().unreadable)
+    for (const m of getUnreplied())
+      if (m.chat_id.endsWith("@g.us")) handedToNobody.add(m.id);
   await startIpcListener();
+  setTimeout(() => {
+    everybodyIsBack = true;
+    forgetStrayRoutes();
+  }, ROUTES_RETURN_MS).unref();
   await connectWhatsApp();
 }
 
@@ -1671,13 +1716,15 @@ function openToSend(f: string, chatId: string): OpenFile {
       folder: route.files,
       // The state directory is in assertSendable too, except for inbox/, where
       // files from every other chat land. The default account's directory as
-      // well, when this is not it, and any other linked account's.
+      // well, when this is not it, and any other account's: a linked device
+      // keeps its login there, and every account, one on the Cloud API too,
+      // the token its sessions find each other with.
       never: [
         STATE_DIR,
         join(homedir(), ".whatsapp-channel"),
         ...SENSITIVE_HOME_DIRS.map((d) => join(homedir(), d)),
       ],
-      neverBeside: basename(AUTH_DIR),
+      neverBeside: [basename(AUTH_DIR), basename(IPC_TOKEN_FILE)],
     };
   }
   const file = openForSending(f, rule);
@@ -6401,7 +6448,8 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   });
   // The group's session left while a voice note was transcribed: nobody is
   // working on this.
-  if (!handed) typing.stop(remoteJid);
+  if (!handed && groupRoutes.now().routeOf(remoteJid) !== null)
+    typing.stop(remoteJid);
   // Handed to the agent: "typing…" stays up (started before media handling)
   // until it replies here (the reply tool stops it) or
   // WHATSAPP_TYPING_MAX_MINUTES runs out.

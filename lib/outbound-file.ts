@@ -33,9 +33,9 @@ export type FolderRule = {
   folder: string;
   /** Folders it may not be in, even when they are inside that one. */
   never: string[];
-  /** Nor anywhere under a folder that holds an entry of this name: another
-   *  account's state directory, wherever it is kept. */
-  neverBeside?: string;
+  /** Nor anywhere under a folder that holds an entry of one of these names:
+   *  another account's state directory, wherever it is kept. */
+  neverBeside?: string[];
 };
 
 export type OpenFile = { fd: number; size: number };
@@ -86,7 +86,7 @@ function assertInFolder(path: string, fd: number, rule: FolderRule): void {
   }
   if (rule.neverBeside)
     for (let dir = dirname(real); ; dir = dirname(dir)) {
-      if (existsSync(join(dir, rule.neverBeside)))
+      if (rule.neverBeside.some((name) => existsSync(join(dir, name))))
         throw new Error(
           `refusing to send ${path}: files in ${dir} are never sent to this group`,
         );

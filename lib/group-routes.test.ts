@@ -274,14 +274,28 @@ describe("GroupRoutes", () => {
     expect(routes.now().heldFrom(G2, "s2")).toBeNull();
   });
 
-  test("a file that moved: the one that is there counts, not the memory of the old one", () => {
+  test("a file that is gone keeps its ties beside another one, and nobody has what they disagree on", () => {
     const { path, routes } = setup(file({ [G1]: route("s1") }));
     routes.now();
-    const moved = path + ".moved";
-    renameSync(path, moved);
-    expect(routes.now().heldFrom(G1, "s2")).not.toBeNull();
-    writeFileSync(moved, file({ [G1]: route("s2") }));
-    routes.add(moved);
+    const second = path + ".second";
+    writeFileSync(second, file({}));
+    routes.add(second);
+    rmSync(path);
+    for (let look = 0; look < 2; look++) {
+      expect(routes.now().heldFrom(G1, "s1")).toBeNull();
+      expect(routes.now().heldFrom(G1, "s2")).not.toBeNull();
+    }
+    writeFileSync(second, file({ [G1]: route("s2", { files: "/other" }) }));
+    for (const session of ["s1", "s2"])
+      expect(routes.now().heldFrom(G1, session)).not.toBeNull();
+    expect(routes.now().routeOf(G1)).toMatchObject({
+      session: null,
+      files: null,
+    });
+    // Forgetting who is not there does not forget it either.
+    expect(routes.forgetUnread(new Set())).toBe(false);
+    // Its own next version does count.
+    writeFileSync(path, file({}));
     expect(routes.now().heldFrom(G1, "s2")).toBeNull();
   });
 
@@ -307,13 +321,31 @@ describe("GroupRoutes", () => {
     expect(said.join()).toContain("larger than 1 MB");
   });
 
+  // Replaced between the look and the open: the text came from the new file, so
+  // the new file's stamp is the one that goes with it.
+  test("the stamp kept is the one of the file that was read", () => {
+    let onDisk = "old";
+    const read: string[] = [];
+    const routes = new GroupRoutes(() => {}, {
+      stamp: () => onDisk,
+      read: () => {
+        if (read.length === 0) onDisk = "new";
+        read.push(onDisk);
+        return { stamp: onDisk, raw: file({}) };
+      },
+    });
+    routes.add("/routes.json");
+    for (let i = 0; i < 3; i++) routes.now();
+    expect(read).toEqual(["new"]);
+  });
+
   test("a file that did not change is not read again", () => {
     let reads = 0;
     const routes = new GroupRoutes(() => {}, {
       stamp: () => "same",
       read: () => {
         reads++;
-        return file({ [G1]: route("s1") });
+        return { stamp: "same", raw: file({ [G1]: route("s1") }) };
       },
     });
     routes.add("/routes.json");
@@ -327,7 +359,7 @@ describe("GroupRoutes", () => {
       stamp: () => "same",
       read: () => {
         if (!readable) throw Object.assign(new Error("no"), { code: "EACCES" });
-        return file({ [G1]: route("s1") });
+        return { stamp: "same", raw: file({ [G1]: route("s1") }) };
       },
     });
     routes.add("/routes.json");

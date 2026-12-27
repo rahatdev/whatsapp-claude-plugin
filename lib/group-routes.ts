@@ -18,20 +18,31 @@
 // to the wrong session cannot be taken back.
 //  - Once a good file has been read, a missing, half-written or unknown one
 //    changes nothing: the last good routes stay in force until the next good
-//    file. Nothing is widened, and no other chat notices.
+//    version of THAT file, or until this process ends. Nothing is widened, and
+//    no other chat notices.
 //  - Before any good file has been read, WHICH groups are tied is not known.
 //    So every GROUP is held back (logged, counted, named as held) and every
 //    other chat works as always. Guessing "none are tied" would hand a tied
 //    group to all of them exactly once per restart.
 //  - Several files can be known, each named by some session. One that never was
 //    readable says nothing while another is good, or a single session with a
-//    wrong path would silence every group for all of them. One that is gone
-//    counts only while no other good one is there: its writer moved it.
+//    wrong path would silence every group for all of them. One that once was
+//    good counts to the end, gone or not: another file being there says
+//    nothing about the groups this one tied. So a file that moved leaves its
+//    ties behind, and where old and new disagree the group is nobody's.
 //  - Inside a good file, a real group id with a value that makes no sense
 //    belongs to nobody. Dropping the entry would untie the group, which is
 //    the one thing a mistake must not do.
 
-import { readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  statSync,
+  type Stats,
+} from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { oneLine } from "./message-view";
 import { safeName } from "./sanitize";
@@ -181,31 +192,42 @@ export class RouteView {
 export type RoutesIo = {
   /** Changes whenever the file may have changed. Throws when it is not there. */
   stamp(path: string): string;
-  read(path: string): string;
+  /** The text, and the stamp of the very file it came out of. */
+  read(path: string): { stamp: string; raw: string };
 };
 
 const FILE_MAX = 1024 * 1024;
 
+// Time and size, plus the inode: a file replaced by rename within the clock's
+// resolution, by one of the same length (one session id for another), is still
+// a different file.
+const stampOf = (s: Stats): string =>
+  [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(":");
+
 const disk: RoutesIo = {
-  // Time and size, plus the inode: a file replaced by rename within the
-  // clock's resolution, by one of the same length (one session id for
-  // another), is still a different file.
-  stamp(path) {
-    const s = statSync(path);
-    // Checked before it is opened: reading a named pipe waits for a writer, and
-    // a device never ends. Either would stop the whole server.
-    if (!s.isFile()) throw new Error("it is not a regular file");
-    if (s.size > FILE_MAX) throw new Error("it is larger than 1 MB");
-    return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(":");
+  stamp: (path) => stampOf(statSync(path)),
+  // Opened once, and what was opened is what is looked at. NONBLOCK: opening a
+  // named pipe would otherwise wait for a writer, and stop the whole server.
+  read(path) {
+    const fd = openSync(
+      path,
+      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      const s = fstatSync(fd);
+      if (!s.isFile()) throw new Error("it is not a regular file");
+      if (s.size > FILE_MAX) throw new Error("it is larger than 1 MB");
+      return { stamp: stampOf(s), raw: readFileSync(fd, "utf8") };
+    } finally {
+      closeSync(fd);
+    }
   },
-  read: (path) => readFileSync(path, "utf8"),
 };
 
 type KnownFile = {
   stamp: string;
+  /** What the last good version said; null = there never was one. */
   table: RouteTable | null;
-  /** Not there at the last look. */
-  gone: boolean;
   /** What was last said about it, so each thing is said once. */
   said: string;
 };
@@ -229,7 +251,7 @@ export class GroupRoutes {
     if (!clean || !isAbsolute(clean)) return false;
     const file = resolve(clean);
     if (this.files.has(file)) return false;
-    this.files.set(file, { stamp: "", table: null, gone: false, said: "" });
+    this.files.set(file, { stamp: "", table: null, said: "" });
     return true;
   }
 
@@ -258,24 +280,18 @@ export class GroupRoutes {
 
   now(): RouteView {
     for (const [path, known] of this.files) this.refresh(path, known);
-    const good = [...this.files.values()].filter((f) => f.table !== null);
-    const there = good.filter((f) => !f.gone);
-    return new RouteView(
-      (there.length > 0 ? there : good).map((f) => f.table!),
-      this.active && good.length === 0,
-    );
+    const good = [...this.files.values()].flatMap((f) => f.table ?? []);
+    return new RouteView(good, this.active && good.length === 0);
   }
 
   private refresh(path: string, known: KnownFile): void {
     let why: string;
     try {
-      const stamp = this.io.stamp(path);
-      known.gone = false;
-      if (stamp === known.stamp) return;
-      const raw = this.io.read(path);
+      if (this.io.stamp(path) === known.stamp) return;
+      const { stamp, raw } = this.io.read(path);
       // From here on this version of the file has been judged, good or bad.
-      // The stamp was taken before the read, so a write in between is seen as
-      // one more change, never missed.
+      // The stamp was taken before the text was read, so a write in between is
+      // seen as one more change, never missed.
       known.stamp = stamp;
       const { routes, problems } = parseRoutes(raw);
       known.table = routes;
@@ -283,7 +299,6 @@ export class GroupRoutes {
       return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      known.gone = code === "ENOENT";
       if (code) known.stamp = ""; // not read at all: look again every time
       why =
         code === "ENOENT"

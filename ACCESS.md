@@ -107,19 +107,21 @@ What holds for a tied group:
 
 - **Its messages reach its session alone.** That covers everything that comes out of a chat: messages, edits, photos, voice notes once transcribed, poll votes, `/new` and the group's cron jobs.
 - **Other sessions learn two things about it**: whose it is and how many messages wait. `catch_up`, `unreplied`, `wait_for_messages`, `download_attachment` and `group_roster` give them no text, no sender and no media. They can still write there, but not mark its messages read, show "typing…" or answer what waits there.
-- **Files leave from its folder only**, whichever session sends them. The file that is checked is the file that is read. A link out of the folder is refused, so is a hard link, and so is anything in the channel's own directory or another linked account's, `inbox/` included. With [`WHATSAPP_ATTACH_DIRS`](./USAGE.md#restricting-which-files-can-be-attached) set, both rules apply.
+- **Files leave from its folder only**, whichever session sends them. The file that is checked is the file that is read. A link out of the folder is refused, so is a hard link, and so is anything in the channel's own directory or another account's, linked device or Cloud API, `inbox/` included. With [`WHATSAPP_ATTACH_DIRS`](./USAGE.md#restricting-which-files-can-be-attached) set, both rules apply.
 - **`reply_to`, `react` and `edit_message` cannot point across its wall**, at a message from another chat or from another chat at one of its own.
 - **Nobody in a group can answer a permission request**, or change any of this from the chat.
-- **Nothing is missed quietly.** What came in while its session was away waits. When the session is back, or the group becomes its own, it gets one notice with the number, and a reply there answers only the messages it was handed or shown.
+- **Nothing is missed quietly.** What came in while its session was away waits. When the session is back, or the group becomes its own, it gets one notice with the number, and a reply there answers only the messages it was handed or shown. If the group is tied to nobody any more, every session gets that notice instead.
 - With its session away nothing in the group looks picked up: no ack reaction and no "typing…". A cron job due then is skipped, and `diag.log` says so.
 
 The file is read again whenever it changed, at every message and every tool call, so a change needs no restart.
 Replace it whole (write beside it, then rename).
-When it cannot be read or makes no sense, the last good version stays in force.
+When it cannot be read, makes no sense or is gone, its last good version stays in force for as long as the sessions that read it run.
 If no good version of any routes file has been read since the session holding the connection started, it cannot be known which groups are tied, so **every group is held back** until the file can be read; direct messages are not affected.
 Nothing is lost: what is held back is logged, and waits.
 So write the file, even with empty `routes`, before you name it to a session, and keep its path.
-It has to be a regular file of at most 1 MB.
+A file that moved leaves its ties behind: old and new both count, and a group they disagree on is handed to nobody.
+A path that never was readable counts only while no other file is good, and is forgotten when no session names it any more.
+The file has to be a regular one of at most 1 MB.
 An entry whose value makes no sense ties its group to nobody rather than to everybody.
 
 The session that holds the WhatsApp connection enforces all this for every session on it, those that were given neither variable included.

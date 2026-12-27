@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import {
   mkdirSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   truncateSync,
   writeFileSync,
@@ -760,6 +761,88 @@ describe("signals and waiting messages of a tied group", () => {
   }, 30000);
 });
 
+// A file that is gone says nothing about the groups it tied, and a session that
+// passes by with a file of its own must not untie them.
+describe("a routes file that is gone, beside another one", () => {
+  const wa = new SharedConnection(access);
+  const share = join(wa.root, "share");
+  afterAll(() => wa.end(), 30000);
+
+  test("still ties its groups: nothing is handed over, shown or sent", async () => {
+    mkdirSync(share);
+    writeFileSync(join(share, "cut.txt"), "the cut");
+    const secret = join(wa.root, "elsewhere", "secret.txt");
+    writeFileSync(secret, "SECRET");
+    // A Cloud API account's state directory: it has no linked-device login.
+    const cloud = join(wa.root, "cloud-account");
+    mkdirSync(join(cloud, "inbox"), { recursive: true });
+    writeFileSync(join(cloud, ".ipc-token"), "x");
+    writeFileSync(join(cloud, "inbox", "photo.txt"), "from a customer");
+    const club = (files: string) => ({
+      [CLUB]: { session: "owner", name: "Studio", files },
+    });
+    const send = (file: string) =>
+      owner.say("reply", { chat_id: CLUB, text: "", files: [file] });
+
+    wa.route(club(wa.root));
+    const holder = await wa.join("holder");
+    const owner = await wa.join("owner");
+    expect(await send(join(cloud, "inbox", "photo.txt"))).toContain(
+      "never sent",
+    );
+    expect(await send(secret)).toContain("sent");
+    wa.route(club(share));
+    expect(await send(secret)).toContain("can only come from");
+
+    // It asks for nothing, so all it knows is what it read when it was told.
+    const quiet = await wa.join();
+    const second = join(wa.root, "elsewhere", "second.json");
+    writeFileSync(second, JSON.stringify({ version: 1, routes: {} }));
+    const stray = await OlderSession.join(wa.dir, { routes: second });
+    stray.leave();
+    rmSync(wa.routesFile);
+    await settle();
+
+    const id = nextId();
+    await wa.arrives({
+      key: inGroup(CLUB, id),
+      message: { conversation: "for the studio only" },
+    });
+    await until(() => !!owner.noteFor(id));
+    await settle();
+    expect(holder.noteFor(id)).toBeUndefined();
+    for (const args of [{}, { chat: CLUB }])
+      expect(await holder.say("catch_up", args)).toContain("belongs to Studio");
+    expect(await holder.say("unreplied")).not.toContain("studio only");
+    expect(await send(secret)).toContain("can only come from");
+    expect(await send(join(share, "cut.txt"))).toContain("sent");
+
+    // Two files that disagree: nobody's, rather than either's.
+    writeFileSync(
+      second,
+      JSON.stringify({
+        version: 1,
+        routes: { [CLUB]: { session: "holder", name: "Desk" } },
+      }),
+    );
+    const between = nextId();
+    await wa.arrives({
+      key: inGroup(CLUB, between),
+      message: { conversation: "whose now?" },
+    });
+    await until(() => wa.logged().some((l) => l.id === between));
+    await settle();
+    expect([holder, owner].filter((s) => s.noteFor(between))).toEqual([]);
+
+    // The connection moves to one that never looked while the file was there.
+    await owner.stop();
+    await holder.stop();
+    await until(() => quiet.stderr.includes("won the singleton lock"), 20000);
+    await wa.movedTo(quiet);
+    expect(await quiet.say("catch_up")).toContain("belongs to Studio / Desk");
+  }, 60000);
+});
+
 describe("a connection held by a session without the variables", () => {
   const wa = new SharedConnection(access);
   let plain: Session;
@@ -909,6 +992,32 @@ describe("without the variables", () => {
       expect(await session.say("unreplied")).toContain("for all");
       const status = await session.call("status");
       expect(textOf(status)).not.toContain("belongs to");
+    }
+  }, 60000);
+
+  // The owner's own chat, which another session handles and which is not here.
+  // "typing…" stays up there until it is, as it did before there were routes.
+  test("typing is left alone when nobody was handed a message", async () => {
+    const alone = new SharedConnection(access);
+    try {
+      const session = await alone.join(undefined, {
+        WHATSAPP_SELF_CHAT_SESSION: "nora",
+        WHATSAPP_TYPING_MAX_MINUTES: "5",
+      });
+      const id = nextId();
+      const own = `${OWN_PHONE.split("@")[0]}@s.whatsapp.net`;
+      await alone.arrives({
+        key: { remoteJid: own, fromMe: true, id },
+        message: { conversation: "note" },
+      });
+      await until(() => alone.logged().some((l) => l.id === id));
+      await settle();
+      expect(session.noteFor(id)).toBeUndefined();
+      const shown = alone.sent().flatMap((s) => s.content.presence ?? []);
+      expect(shown.length).toBeGreaterThan(0);
+      expect(shown).not.toContain("paused");
+    } finally {
+      await alone.end();
     }
   }, 60000);
 
