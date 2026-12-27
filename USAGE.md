@@ -249,6 +249,11 @@ Other media types (**voice notes, audio, video, documents, stickers**) are lazy 
 
 Outbound, `reply`'s `files` picks the message type from the extension: images send as photos, `.mp4`/`.mov`/`.avi` as video, `.mp3`/`.m4a` as audio, and anything else as a document. On linked device an `.ogg` or `.opus` file that contains Opus goes out as a **voice note** (push-to-talk, the green play button); an `.ogg` holding Vorbis stays a document, since WhatsApp voice notes have to be Opus. To turn other audio into a voice note: `ffmpeg -i in.wav -c:a libopus -b:a 32k -ac 1 note.ogg`. On Cloud API `.ogg` sends as plain audio, as before.
 
+A file over 16 MB, WhatsApp's limit for photos, video and audio, goes as a **document** on linked device, up to 100 MB and in its original quality.
+Nothing has to be asked for: a 40 MB `.mp4` given to `reply` arrives as a file named after it, with its own type.
+The call lasts as long as the upload does, which can be longer than some MCP clients wait for an answer; the file still goes out, so look at the chat before sending it again.
+Cloud API keeps its 16 MB limit for every file.
+
 ### Restricting which files can be attached
 
 By default `reply` can attach any readable file except the channel's own state (credentials, logs) and a short blocklist (`~/.ssh`, `~/.aws`, `~/.gnupg`, files named `.env*`). That list is a speed bump: a secret stored anywhere else, under any other name, can still be sent, and a reply is only one prompt injection away from an allowlisted chat.
@@ -261,6 +266,8 @@ WHATSAPP_ATTACH_DIRS=~/.whatsapp-channel/outbox:~/Pictures/share
 ```
 
 With it set, only files received into `~/.whatsapp-channel/inbox/` or living under a listed directory can be attached; everything else is refused before it is read. The blocklist above still applies inside the listed directories. Unset or empty keeps the default behaviour.
+
+A group that is tied to one session has a folder of its own, and `inbox/` is closed to it: see [One group for one session](./ACCESS.md#one-group-for-one-session).
 
 ## Polls
 

@@ -7,6 +7,8 @@ import { safeName } from "./sanitize";
 export function formatGroupList(
   groups: { id: string; subject?: string | null }[],
   allowlist: Record<string, { roster?: boolean }>,
+  // Whose a group is, when it belongs to another session (lib/group-routes.ts).
+  whose: (id: string) => string | undefined = () => undefined,
 ): string {
   if (groups.length === 0) return "This account is not in any groups.";
   const allowed = groups
@@ -15,10 +17,10 @@ export function formatGroupList(
     // rendered into text the model reads.
     .map((g) => ({ ...g, name: safeName(g.subject)?.trim() || "(no name)" }))
     .sort((a, b) => a.name.localeCompare(b.name));
-  const lines = allowed.map(
-    (g) =>
-      `${g.name}${allowlist[g.id]?.roster ? "  (roster access)" : ""}\n    ${g.id}`,
-  );
+  const lines = allowed.map((g) => {
+    const owner = whose(g.id);
+    return `${g.name}${allowlist[g.id]?.roster ? "  (roster access)" : ""}${owner ? `  (${owner})` : ""}\n    ${g.id}`;
+  });
   return allowed.length
     ? `${allowed.length} allowlisted group(s):\n\n${lines.join("\n")}`
     : "No joined group is allowlisted.";

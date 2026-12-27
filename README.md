@@ -144,6 +144,7 @@ transcription and context recovery also work with Cloud API.
 - **Note-to-self commands.** Linked on your own number, your "Message yourself" chat talks straight to Claude, typed or by voice note, optionally only when a message starts with a trigger word such as "Nora", and answered by the one session you name ([details](./USAGE.md#talking-to-claude-from-your-own-chat)).
 - **Access control.** Pairing codes, allowlists, and per-group policies gate every inbound message — strangers never reach your session. Managed via `/whatsapp-channel:access` in Claude Code, or `bun scripts/access.ts` anywhere.
 - **Per-group personalities.** Each group gets its own `config.md` with a custom personality and conversation memory.
+- **One group for one session.** Of several sessions on one machine, a group can belong to a single one: only that session is handed its messages, and files for it leave from one folder ([details](./ACCESS.md#one-group-for-one-session)).
 - **Permission relay.** Approve or deny Claude's tool requests from WhatsApp with an emoji reaction (👍 / 👎).
 - **Cron tasks.** A `## Cron Jobs` section in a group's `config.md` schedules recurring server-side tasks.
 - **Context recovery.** After a restart, `catch_up` with no arguments says how many messages are waiting per chat - counts only, no message text - plus open tasks from `tasks.md`. Name a chat and it replays that room's recent two-way conversation, so a fresh session resumes mid-flight work without reading every chat it has.

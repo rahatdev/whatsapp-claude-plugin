@@ -12,10 +12,18 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 
 export type IpcMessage =
-  | { type: "hello"; token: string }
+  // session and routes: who is connecting (WHATSAPP_SESSION_ID) and the routes
+  // file it was given (WHATSAPP_ROUTES_FILE), absent when it has none. Added in
+  // 0.36.0; an older side reads only the token.
+  | { type: "hello"; token: string; session?: unknown; routes?: unknown }
   | { type: "call"; id: string; name: string; args: Record<string, unknown> }
   | { type: "result"; id: string; result: unknown }
-  | { type: "notify"; method: string; params: unknown };
+  | { type: "notify"; method: string; params: unknown }
+  // primary -> secondary, before the hello ack and when it learns another: the
+  // routes files this connection is held to. A type of its own, not a notify:
+  // an older secondary skips a type it does not know, and passes every notify
+  // on to its MCP client.
+  | { type: "routes"; files: unknown };
 
 // Windows named pipes live in a fixed, flat namespace (\\.\pipe\<name>), not
 // an arbitrary filesystem path - unlike Unix domain sockets, which can just
@@ -45,7 +53,7 @@ export function encode(msg: IpcMessage): string {
   return JSON.stringify(msg) + "\n";
 }
 
-const IPC_TYPES = new Set(["hello", "call", "result", "notify"]);
+const IPC_TYPES = new Set(["hello", "call", "result", "notify", "routes"]);
 
 function isIpcMessage(v: unknown): v is IpcMessage {
   return (
@@ -111,7 +119,7 @@ export function isStaleSocket(probe: SocketProbe): boolean {
 // "accepted" from "about to be destroyed for a bad token": server.ts's drop()
 // destroys the socket asynchronously, so a call written immediately after a
 // rejected hello is silently lost. Reusing `result` keeps the protocol at
-// four shapes; echoing the hello back instead would put the shared secret on
+// the shapes it has; echoing the hello back instead would put the shared secret on
 // the wire a second time for no gain. Call ids are decimal counters
 // (PendingCalls), so none of them can ever collide with this.
 export const IPC_HELLO_ID = "hello";

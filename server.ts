@@ -55,6 +55,7 @@ import {
   renameSync,
   realpathSync,
   chmodSync,
+  closeSync,
   existsSync,
 } from "fs";
 import { homedir } from "os";
@@ -69,7 +70,28 @@ import { caseSafeKeys } from "./lib/auth-keys";
 import { cronMatches, parseCronSection } from "./lib/cron";
 import { extractMentions, extractText } from "./lib/inbound-message";
 import { parseMaxStore } from "./lib/max-store";
-import { fileMessage } from "./lib/outbound-media";
+import {
+  fileMessage,
+  largeFileMessage,
+  MAX_MEDIA_BYTES,
+  maxFileBytes,
+} from "./lib/outbound-media";
+import {
+  openForSending,
+  readOpened,
+  streamOpened,
+  type FolderRule,
+  type OpenFile,
+} from "./lib/outbound-file";
+import {
+  GroupRoutes,
+  heldLine,
+  heldReason,
+  routesInstruction,
+  sessionId,
+  taskNames,
+  type Held,
+} from "./lib/group-routes";
 import {
   addPoll,
   candidatePairs,
@@ -221,6 +243,12 @@ const ROLE_FILE = join(STATE_DIR, `.role-${process.pid}`);
 // startup, so this only needs computing once.
 const IPC_SOCKET_PATH = ipcSocketPath(resolve(STATE_DIR));
 
+// This session's own id, the one WHATSAPP_ROUTES_FILE uses for it. Taken from
+// the real environment, before the shared .env below is loaded into it: a value
+// in that file would make every session on the account the same one, and each
+// of them the owner of every tied group.
+const SESSION_ID = sessionId(process.env);
+
 // Load ~/.whatsapp-channel/.env into process.env. Real env wins — EXCEPT for
 // the provider keys, where a non-empty value in the file wins over the plugin
 // userConfig that .mcp.json forwards. Same rule as lib/provider.ts's
@@ -352,6 +380,25 @@ function logDiag(line: string): void {
     // Never let logging break the pipeline it is there to explain.
   }
 }
+
+// Which group belongs to which session (WHATSAPP_ROUTES_FILE). Rules in
+// lib/group-routes.ts. No file named here or by a session sharing this
+// connection: nothing below that asks it ever holds anything back.
+//
+// The primary enforces it, for every session on the connection: it runs all
+// their tool calls and sends all their notifications. So it has to know who
+// each of them is (the hello carries WHATSAPP_SESSION_ID), and it learns the
+// file from them when its own environment names none. A session that says
+// nothing about itself, an older version included, is nobody's owner.
+const groupRoutes = new GroupRoutes((line) =>
+  logDiag(`${LOG_PREFIX}: ${line}\n`),
+);
+// resolve(): a relative path is a mistake, and must read as a file that is not
+// there (groups held back), not as no file at all (groups handed to everyone).
+const OWN_ROUTES_FILE = process.env.WHATSAPP_ROUTES_FILE?.trim()
+  ? resolve(process.env.WHATSAPP_ROUTES_FILE.trim())
+  : undefined;
+if (OWN_ROUTES_FILE) groupRoutes.add(OWN_ROUTES_FILE);
 
 mkdirSync(PROVIDER === "baileys" ? AUTH_DIR : STATE_DIR, {
   recursive: true,
@@ -664,6 +711,9 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
   const buf = new LineBuffer();
   let authed = false;
   let preAuthBytes = 0;
+  // The session behind this connection, "" when it did not say (an older
+  // version, or one started without an id). Never matches a route then.
+  let caller = "";
   // This connection's wait_for_messages "already handed" set. Dies with the
   // closure, so a reconnecting secondary sees the backlog again by design.
   const seen = new Set<string>();
@@ -677,7 +727,10 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
   // both the error path above and a normal disconnect - no separate
   // error-path removal needed. A no-op delete() before the socket ever
   // authed (never added) is harmless.
-  socket.on("close", () => secondarySockets.delete(socket));
+  socket.on("close", () => {
+    secondarySockets.delete(socket);
+    if (routesNamedBy.delete(socket)) forgetStrayRoutes();
+  });
   socket.on("data", (chunk: string) => {
     if (!authed) {
       preAuthBytes += Buffer.byteLength(chunk, "utf8");
@@ -689,12 +742,20 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
           return drop("bad or missing hello");
         }
         authed = true;
+        caller = typeof msg.session === "string" ? msg.session.trim() : "";
+        startAfresh(caller);
+        learnRoutes(socket, msg.routes);
+        // Before the ack, so the secondary knows them by the time it is up. It
+        // also tells it that this primary holds groups back at all: an older
+        // one never sends this (see olderPrimaryRefusal). A version that does
+        // not know the frame skips it.
+        socket.write(encode({ type: "routes", files: groupRoutes.paths() }));
         // Tell the secondary it is safe to start relaying. Without this it
         // cannot distinguish acceptance from a drop() that has not landed yet.
         socket.write(
           encode({ type: "result", id: IPC_HELLO_ID, result: "ok" }),
         );
-        secondarySockets.add(socket);
+        secondarySockets.set(socket, caller);
         logDiag(`${LOG_PREFIX}: ipc: secondary connected\n`);
         continue;
       }
@@ -711,7 +772,11 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
         // deliberately not the unreplied-suffix wrapper: the secondary adds
         // that itself from the shared message log, and doing it here too
         // would append it twice.
-        void handleToolCall({ params: { name, arguments: args } }, seen)
+        void handleToolCall(
+          { params: { name, arguments: args } },
+          seen,
+          caller,
+        )
           .then((result) => {
             if (!socket.destroyed) {
               socket.write(encode({ type: "result", id, result }));
@@ -734,7 +799,7 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
         continue;
       }
       // A secondary is never expected to send `notify` (that's primary ->
-      // secondary only, via broadcastToSecondaries) or a second `hello`.
+      // secondary only, via handOut), `routes` or a second `hello`.
       logDiag(
         `${LOG_PREFIX}: ipc: ignoring unexpected ${msg.type} from secondary\n`,
       );
@@ -749,16 +814,225 @@ const IPC_PROBE_TIMEOUT_MS = 1000;
 
 let ipcServer: NetServer | null = null;
 
-// Every currently-connected, token-verified secondary, for broadcasting
-// inbound-message notifications to. Populated on a
+// Every currently-connected, token-verified secondary and the session id it
+// gave, for handing inbound-message notifications to. Populated on a
 // successful hello (handleIpcConnection), pruned on socket close.
-const secondarySockets = new Set<NetSocket>();
+const secondarySockets = new Map<NetSocket, string>();
 
-function broadcastToSecondaries(method: string, params: unknown): void {
-  const frame = encode({ type: "notify", method, params });
-  for (const s of secondarySockets) {
-    if (!s.destroyed) s.write(frame);
+const CHANNEL_METHOD = "notifications/claude/channel";
+
+type ChannelParams = {
+  content: string;
+  meta: { chat_id: string } & Record<string, unknown>;
+};
+
+// What each session has been handed or shown of the groups that are tied to it,
+// by message id. A tied group's message can arrive while its session is away,
+// between two connections or before the group was its own, and then nobody is
+// handed it. So a reply there answers only what its sender has seen, and
+// tellWhatWaits says that there is more. Kept while a message is unreplied.
+const seenBy = new Map<string, Set<string>>();
+// For tellWhatWaits: what a tied group's session was told is waiting, and what
+// came in while a group was held back and nobody was there to be handed it.
+const toldAbout = new Map<string, Set<string>>();
+const handedToNobody = new Set<string>();
+
+function noteFor(
+  notes: Map<string, Set<string>>,
+  session: string,
+  ids: Iterable<string>,
+): void {
+  if (!groupRoutes.active) return;
+  const known = notes.get(session) ?? new Set<string>();
+  for (const id of ids) known.add(id);
+  notes.set(session, known);
+}
+
+/** A session says hello. It may be a new process under its old id, which has
+ *  been shown and told nothing yet. Not when another live connection has that
+ *  id, or this process itself: what that one has seen still holds. */
+function startAfresh(session: string): void {
+  if (session === SESSION_ID) return;
+  for (const [s, id] of secondarySockets)
+    if (id === session && !s.destroyed) return;
+  seenBy.delete(session);
+  toldAbout.delete(session);
+  waitingKey = "";
+}
+
+/** Hands one chat's notification to the sessions that may have it. EVERY
+ *  notification that comes out of a chat goes through here - messages, votes,
+ *  /new, cron - because a path of its own is a path around the routes. They
+ *  are read now, at the moment of handing over: a voice note can take minutes
+ *  to transcribe, and the group may have changed hands meanwhile.
+ *
+ *  `everyone` false is the older rule for /new and cron, the primary's session
+ *  alone. A tied group overrides it: its session is the one that needs them,
+ *  whichever process holds the connection. `onHanded` runs once a session has
+ *  it. Returns whether any session was handed it. */
+function handOut(
+  params: ChannelParams,
+  {
+    everyone,
+    what,
+    onHanded,
+  }: { everyone: boolean; what: string; onHanded?: () => void },
+): boolean {
+  const view = groupRoutes.now();
+  const chat = params.meta.chat_id;
+  const tied = view.routeOf(chat) !== null;
+  const id = String(params.meta.message_id ?? "");
+  // Not into this session when the self-chat belongs to another one either;
+  // the secondaries decide that for themselves.
+  const mine =
+    view.heldFrom(chat, SESSION_ID) === null &&
+    !withholdFromSession(params, SELF_CHAT_HANDLER, SESSION_NAME);
+  if (mine)
+    mcp
+      .notification({ method: CHANNEL_METHOD, params })
+      .then(() => onHanded?.())
+      .catch((err) => {
+        logDiag(`${LOG_PREFIX}: failed to deliver ${what} to Claude: ${err}\n`);
+      });
+  if (mine) noteFor(seenBy, SESSION_ID, [id]);
+  if (!everyone && !tied) return mine;
+  const frame = encode({ type: "notify", method: CHANNEL_METHOD, params });
+  let handed = false;
+  for (const [s, session] of secondarySockets) {
+    if (s.destroyed || view.heldFrom(chat, session) !== null) continue;
+    s.write(frame);
+    noteFor(seenBy, session, [id]);
+    handed = true;
   }
+  if (tied && handed && !mine) onHanded?.();
+  if (tied && !handed && !mine) handedToNobody.add(id);
+  return mine || handed;
+}
+
+const WAITING_TICK_MS = 5000;
+let waitingKey = "";
+let notices = 0;
+
+/** Tells a session, once and by number only, that messages wait in its group
+ *  which it was never handed. Looked at every few seconds rather than at each
+ *  event that can cause it: its session coming back, a route that now names
+ *  it, a backlog, the connection moving, a routes file that became readable. */
+function tellWhatWaits(): void {
+  // Without routes there can still be something to tell: what was held back
+  // until the last routes file was forgotten.
+  if (!groupRoutes.active && handedToNobody.size === 0) return;
+  const view = groupRoutes.now();
+  const here = new Set([SESSION_ID]);
+  for (const [s, session] of secondarySockets)
+    if (!s.destroyed) here.add(session);
+  let log = "";
+  try {
+    const s = statSync(MESSAGE_LOG);
+    log = `${s.size}:${s.mtimeMs}`;
+  } catch {}
+  const key = JSON.stringify([
+    log,
+    [...here],
+    view.unreadable,
+    view.tied().map((id) => [id, view.routeOf(id)]),
+  ]);
+  if (key === waitingKey) return;
+  waitingKey = key;
+
+  const waiting = getUnreplied();
+  const live = new Set(waiting.map((m) => m.id));
+  for (const ids of [handedToNobody, ...seenBy.values(), ...toldAbout.values()])
+    for (const id of ids) if (!live.has(id)) ids.delete(id);
+
+  const unseen = new Map<string, { to: string | null; ids: string[] }>();
+  for (const m of waiting) {
+    const route = view.routeOf(m.chat_id);
+    if (route === "unknown") continue;
+    if (route) {
+      const to = route.session;
+      if (to === null || !here.has(to)) continue;
+      if (seenBy.get(to)?.has(m.id) || toldAbout.get(to)?.has(m.id)) continue;
+    } else if (!handedToNobody.has(m.id)) continue;
+    // `to` null: the group is free again (the file was unreadable, the tie is
+    // gone). Everybody is told, and only of what nobody was handed.
+    const chat = unseen.get(m.chat_id) ?? {
+      to: route ? route.session : null,
+      ids: [],
+    };
+    chat.ids.push(m.id);
+    unseen.set(m.chat_id, chat);
+  }
+  // Told is told only once it has arrived, so the next tick looks again.
+  if (unseen.size > 0) waitingKey = "";
+  for (const [chat, { to, ids }] of unseen)
+    handOut(
+      {
+        content: `[Waiting] ${ids.length} message(s) wait in this group that you may not have been handed. Call catch_up with chat="${chat}" to read them before you answer there.`,
+        meta: {
+          chat_id: chat,
+          message_id: `waiting-${Date.now()}-${++notices}`,
+          user: "WhatsApp Channel",
+          user_id: "system",
+          ts: new Date().toISOString(),
+          chat_type: "group",
+          group_name: groupNameCache[chat] ?? chat,
+        },
+      },
+      {
+        everyone: true,
+        what: "waiting notice",
+        onHanded: () => {
+          if (to !== null) noteFor(toldAbout, to, ids);
+          else for (const id of ids) handedToNobody.delete(id);
+        },
+      },
+    );
+}
+
+/** Whether any session would be handed this chat's messages right now. False
+ *  only for a tied group whose session is not here: then nothing may look
+ *  picked up in the group (no "typing…", no ack), because nobody has it. */
+function isAttended(chatId: string): boolean {
+  const view = groupRoutes.now();
+  if (view.heldFrom(chatId, SESSION_ID) === null) return true;
+  for (const [s, session] of secondarySockets)
+    if (!s.destroyed && view.heldFrom(chatId, session) === null) return true;
+  return false;
+}
+
+// Which of the sessions connected now named which file.
+const routesNamedBy = new Map<NetSocket, string>();
+const namedRoutes = () =>
+  new Set([
+    ...routesNamedBy.values(),
+    ...(OWN_ROUTES_FILE ? [OWN_ROUTES_FILE] : []),
+  ]);
+
+// How long the sessions of a connection that moved here have to come back. They
+// try every RECONNECT_INTERVAL_MS, so this is several tries for each.
+const ROUTES_RETURN_MS = 10_000;
+let everybodyIsBack = false;
+
+/** Forgets the never-readable files that nobody here names any more. Not before
+ *  the others had time to come back to a new holder of the connection: until
+ *  then "nobody names it" only means that they are still on their way. */
+function forgetStrayRoutes(): void {
+  if (everybodyIsBack && groupRoutes.forgetUnread(namedRoutes())) tellRoutes();
+}
+
+/** A session sharing this connection named a routes file. Everybody on it is
+ *  held to that file from here on, those already connected included. */
+function learnRoutes(socket: NetSocket, file: unknown): void {
+  if (typeof file !== "string") return;
+  routesNamedBy.set(socket, resolve(file.trim()));
+  if (!groupRoutes.add(file)) return;
+  logDiag(`${LOG_PREFIX}: a session on this connection named a routes file\n`);
+  tellRoutes();
+}
+
+function tellRoutes(): void {
+  const frame = encode({ type: "routes", files: groupRoutes.paths() });
+  for (const s of secondarySockets.keys()) if (!s.destroyed) s.write(frame);
 }
 
 // Thin I/O wrapper: turns a connect attempt into the plain outcome
@@ -867,6 +1141,9 @@ type IpcRelay = {
   // Needed only by the reconnect tick, to discard a relay that finished
   // connecting after a lock tick had already promoted us to primary.
   close(): void;
+  // Whether the primary is a version that keeps a tied group from the wrong
+  // sessions. False: it answers every call with every group's messages.
+  holdsRoutes(): boolean;
 };
 
 const IPC_CLOSED_MSG = "primary connection closed";
@@ -882,6 +1159,24 @@ const pendingSecondaryNotifications: Array<{
   method: string;
   params: Record<string, unknown>;
 }> = [];
+
+// Hands this session what the primary relayed, unless it is the owner's
+// self-chat and another session is named to handle it, or a group that is not
+// this session's. A current primary never sends the latter; an older one sends
+// everything. Decided here, at the moment it is handed over, not on arrival: a
+// queued one waits for the MCP client, and the route may change meanwhile.
+function emitRelayed(method: string, params: Record<string, unknown>): void {
+  if (withholdFromSession(params, SELF_CHAT_HANDLER, SESSION_NAME)) return;
+  const chat = (params.meta as { chat_id?: unknown } | undefined)?.chat_id;
+  if (
+    typeof chat === "string" &&
+    groupRoutes.now().heldFrom(chat, SESSION_ID) !== null
+  )
+    return;
+  void mcp.notification({ method, params }).catch((err) => {
+    logDiag(`${LOG_PREFIX}: ipc: failed to re-emit notification: ${err}\n`);
+  });
+}
 
 // Fail closed: a missing, unreadable or empty token file is the same
 // outcome as "no primary reachable" - we do not connect without one. Never
@@ -933,6 +1228,7 @@ function connectToPrimary(
     // its own `s.destroy()` triggers would then misread that as "was live".
     // `live` is set true in exactly one place — the hello-ack branch below.
     let live = false;
+    let primaryHoldsRoutes = false;
     const lost = () => {
       if (notifiedClose) return;
       notifiedClose = true;
@@ -953,7 +1249,20 @@ function connectToPrimary(
     s.setTimeout(IPC_PROBE_TIMEOUT_MS, () => fail("handshake timed out"));
 
     s.on("connect", () => {
-      s.write(encode({ type: "hello", token }));
+      s.write(
+        encode({
+          type: "hello",
+          token,
+          // Left out when there is nothing to say; an older primary reads the
+          // token and ignores the rest.
+          ...(SESSION_ID ? { session: SESSION_ID } : {}),
+          // A primary drops a connection whose first message is over 4096
+          // bytes; a path that long is not worth the connection.
+          ...(OWN_ROUTES_FILE && Buffer.byteLength(OWN_ROUTES_FILE) < 3000
+            ? { routes: OWN_ROUTES_FILE }
+            : {}),
+        }),
+      );
     });
 
     s.on("error", (err) => {
@@ -972,11 +1281,9 @@ function connectToPrimary(
       for (const msg of buf.push(chunk)) {
         if (msg.type === "notify") {
           // Re-emit the primary's inbound-message notification to this
-          // secondary's own MCP client, unchanged - unless it is the owner's
-          // self-chat and another session is named to handle it.
+          // secondary's own MCP client, unchanged (see emitRelayed for the
+          // ones that are not for this session).
           const params = msg.params as Record<string, unknown>;
-          if (withholdFromSession(params, SELF_CHAT_HANDLER, SESSION_NAME))
-            continue;
           if (!mcpReady) {
             if (
               pendingSecondaryNotifications.length >= PENDING_NOTIFICATIONS_CAP
@@ -986,11 +1293,23 @@ function connectToPrimary(
             pendingSecondaryNotifications.push({ method: msg.method, params });
             continue;
           }
-          void mcp.notification({ method: msg.method, params }).catch((err) => {
-            logDiag(
-              `${LOG_PREFIX}: ipc: failed to re-emit notification: ${err}\n`,
+          emitRelayed(msg.method, params);
+          continue;
+        }
+        if (msg.type === "routes") {
+          primaryHoldsRoutes = true;
+          if (Array.isArray(msg.files)) {
+            for (const file of msg.files) groupRoutes.add(file);
+            groupRoutes.forgetUnread(
+              new Set([
+                ...msg.files,
+                ...(OWN_ROUTES_FILE ? [OWN_ROUTES_FILE] : []),
+              ]),
             );
-          });
+            // Read now, not when first asked: should the file go before that
+            // and the connection come here, its groups must still be tied.
+            groupRoutes.now();
+          }
           continue;
         }
         if (msg.type !== "result") continue;
@@ -1023,6 +1342,7 @@ function connectToPrimary(
       close() {
         s.destroy();
       },
+      holdsRoutes: () => primaryHoldsRoutes,
     };
   });
 }
@@ -1167,6 +1487,12 @@ async function becomePrimary(): Promise<void> {
         SESSION_NAME ? `"${SESSION_NAME}"` : "unnamed"
       }, so it ${SELF_CHAT_HANDLER === SESSION_NAME ? "is" : "is not"} handed the self-chat\n`,
     );
+  if (groupRoutes.active)
+    logDiag(
+      `${LOG_PREFIX}: group routes: ${groupRoutes.now().tied().length} group(s) belong to one session; this session has ${
+        SESSION_ID ? "an id" : "no id, so none of them is its own"
+      }\n`,
+    );
   // Said out loud, because a wrong value fails silently: every self-chat
   // message just becomes a note. The .env loader keeps inline "# ..." text,
   // so `nora # assistant` would need all three words.
@@ -1179,13 +1505,23 @@ async function becomePrimary(): Promise<void> {
       }\n`,
     );
   setInterval(pruneMessageLog, 60 * 60 * 1000).unref();
+  setInterval(tellWhatWaits, WAITING_TICK_MS).unref();
   // A promoted secondary loaded sent.jsonl at ITS boot; the primary it is
   // replacing kept appending since. Re-read (pruneMessageLog -> pruneSentLog)
   // before the socket opens, or its replayed sends read as hand replies.
   pruneMessageLog();
   // Same for polls.json: before the socket opens and replays any votes.
   loadPolls();
+  // Which groups are tied is not known, and was not to whoever held the
+  // connection before: what waits in a group now was handed to nobody.
+  if (groupRoutes.now().unreadable)
+    for (const m of getUnreplied())
+      if (m.chat_id.endsWith("@g.us")) handedToNobody.add(m.id);
   await startIpcListener();
+  setTimeout(() => {
+    everybodyIsBack = true;
+    forgetStrayRoutes();
+  }, ROUTES_RETURN_MS).unref();
   await connectWhatsApp();
 }
 
@@ -1302,7 +1638,6 @@ function defaultAccess(): Access {
 }
 
 const MAX_CHUNK_LIMIT = 4096; // practical limit for readability
-const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024; // WhatsApp 16MB media limit
 
 // Home-relative directories nothing legitimate is ever attached from. This is
 // a speed bump, NOT a sandbox: every other readable file on this machine is
@@ -1359,6 +1694,48 @@ function assertSendable(f: string): void {
   if (base === ".env" || base.startsWith(".env.")) {
     throw new Error(`refusing to send credential file: ${f}`);
   }
+}
+
+/** Opens a file `reply` is about to send to this chat, or refuses it. Whether
+ *  the group is tied, and to which folder, is read on every call, so what
+ *  counts is the moment the file is read. The caller closes the file. */
+function openToSend(f: string, chatId: string): OpenFile {
+  assertSendable(f);
+  const route = groupRoutes.now().routeOf(chatId);
+  let rule: FolderRule | null = null;
+  if (route === "unknown")
+    throw new Error(
+      `refusing to send ${f}: which folder files for this group may come from cannot be read right now`,
+    );
+  if (route) {
+    if (route.files === null)
+      throw new Error(
+        `refusing to send ${f}: no folder is chosen for this group, so no file may be sent to it`,
+      );
+    rule = {
+      folder: route.files,
+      // The state directory is in assertSendable too, except for inbox/, where
+      // files from every other chat land. The default account's directory as
+      // well, when this is not it, and any other account's: a linked device
+      // keeps its login there, and every account, one on the Cloud API too,
+      // the token its sessions find each other with.
+      never: [
+        STATE_DIR,
+        join(homedir(), ".whatsapp-channel"),
+        ...SENSITIVE_HOME_DIRS.map((d) => join(homedir(), d)),
+      ],
+      neverBeside: [basename(AUTH_DIR), basename(IPC_TOKEN_FILE)],
+    };
+  }
+  const file = openForSending(f, rule);
+  const max = maxFileBytes(PROVIDER);
+  if (file.size > max) {
+    closeSync(file.fd);
+    throw new Error(
+      `file too large: ${f} (${(file.size / 1024 / 1024).toFixed(1)}MB, max ${max / 1024 / 1024}MB)`,
+    );
+  }
+  return file;
 }
 
 function readAccessFile(): Access {
@@ -2234,30 +2611,34 @@ setInterval(() => {
     if (job.lastFired === minuteKey) continue;
     job.lastFired = minuteKey;
 
+    if (!isAttended(job.groupJid)) {
+      // Not kept for later: a scheduled task run hours late is a different
+      // task. Said, because a cron that never fires looks like a broken one.
+      logDiag(
+        `${LOG_PREFIX}: cron skipped for ${maskJid(job.groupJid)}: the session this group belongs to is not here\n`,
+      );
+      continue;
+    }
     logDiag(
       `${LOG_PREFIX}: cron firing for ${maskJid(job.groupJid)}: ${job.prompt.slice(0, 50)}...\n`,
     );
-    mcp
-      .notification({
-        method: "notifications/claude/channel",
-        params: {
-          content: `[CRON] ${job.prompt}\n\nExecute this scheduled task and send the result to the group using the reply tool.`,
-          meta: {
-            chat_id: job.groupJid,
-            message_id: `cron-${Date.now()}`,
-            user: "Cron Scheduler",
-            user_id: "system",
-            ts: now.toISOString(),
-            chat_type: "group",
-            group_name: groupNameCache[job.groupJid] ?? job.groupJid,
-            group_config_path: groupConfigPath(job.groupJid),
-            group_memory_path: groupMemoryPath(job.groupJid),
-          },
+    handOut(
+      {
+        content: `[CRON] ${job.prompt}\n\nExecute this scheduled task and send the result to the group using the reply tool.`,
+        meta: {
+          chat_id: job.groupJid,
+          message_id: `cron-${Date.now()}`,
+          user: "Cron Scheduler",
+          user_id: "system",
+          ts: now.toISOString(),
+          chat_type: "group",
+          group_name: groupNameCache[job.groupJid] ?? job.groupJid,
+          group_config_path: groupConfigPath(job.groupJid),
+          group_memory_path: groupMemoryPath(job.groupJid),
         },
-      })
-      .catch((err) => {
-        logDiag(`${LOG_PREFIX}: cron notification failed: ${err}\n`);
-      });
+      },
+      { everyone: false, what: "cron task" },
+    );
   }
 }, CRON_TICK_MS).unref();
 
@@ -2648,12 +3029,17 @@ function markReplied(chat_id: string, onlyIds?: ReadonlySet<string>): void {
 async function waitForUnreplied(
   maxMs: number,
   seen: Set<string>,
+  session: string,
 ): Promise<MessageLogEntry[]> {
   const deadline = Date.now() + maxMs;
   for (;;) {
     // Capped HERE, not only in formatMessages: what is marked seen must be
     // what is rendered, or a backlog past the cap is consumed unseen.
-    const pending = takeUnseen(seen, getUnreplied(), MAX_CATCH_UP_LIMIT);
+    const pending = takeUnseen(
+      seen,
+      unrepliedFor(session).entries,
+      MAX_CATCH_UP_LIMIT,
+    );
     if (pending.length > 0) return pending;
     const remaining = deadline - Date.now();
     if (remaining <= 0) return [];
@@ -2735,6 +3121,38 @@ function getUnreplied(): MessageLogEntry[] {
   } catch {
     return [];
   }
+}
+
+/** What of the unreplied messages this session may read, and for every group
+ *  that belongs to another one a line saying whose it is and how many wait.
+ *  Every tool that shows waiting messages reads them from here. */
+function unrepliedFor(
+  session: string,
+  onlyChat?: string,
+): { entries: MessageLogEntry[]; held: string[] } {
+  const view = groupRoutes.now();
+  const entries: MessageLogEntry[] = [];
+  const heldChats = new Map<
+    string,
+    { held: Held; entries: MessageLogEntry[] }
+  >();
+  for (const entry of getUnreplied()) {
+    if (onlyChat && entry.chat_id !== onlyChat) continue;
+    const held = view.heldFrom(entry.chat_id, session);
+    if (!held) {
+      entries.push(entry);
+      continue;
+    }
+    const known = heldChats.get(entry.chat_id);
+    if (known) known.entries.push(entry);
+    else heldChats.set(entry.chat_id, { held, entries: [entry] });
+  }
+  return {
+    entries,
+    held: [...heldChats].map(([chatId, h]) =>
+      heldLine(chatDisplayName(h.entries, chatId), h.held, h.entries.length),
+    ),
+  };
 }
 
 /** Ceiling on catch_up's `limit`. The floor on usefulness is RECENT_LIMIT; this
@@ -3203,6 +3621,7 @@ const mcp = new Server(
       ...(SELF_CHAT_HANDLER && SELF_CHAT_HANDLER !== SESSION_NAME
         ? [notHandlerInstruction(SELF_CHAT_HANDLER), ""]
         : []),
+      ...(groupRoutes.active ? [routesInstruction(), ""] : []),
       'reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions. WhatsApp supports any emoji for reactions (no whitelist restriction).',
       "",
       "On session start, call the status tool immediately to check connection state and show the pairing code if the device is not yet paired. Then call the catch_up tool with NO arguments: it returns how many messages are waiting per chat (with an @ where a mention-gated group addressed you) and the open tasks from tasks.md - counts only, no message text and no chat_id. To read or answer one of them, call catch_up again with `chat` set to that name; that view carries the chat_id, which is what reply needs. Do NOT call unreplied to open a session - it returns the full text of everything outstanding, which is what counts-only exists to avoid; it is there for when you actually want that dump. Resume any open tasks.",
@@ -3354,6 +3773,9 @@ function tryClaimPermissionReply(
   text: string,
 ): boolean {
   const reply = parsePermissionReply(text);
+  // Where groups are tied to sessions, a group never answers one, whatever a
+  // hand-edited owner says: its session acts for everybody in it.
+  if (groupRoutes.active && chatId.endsWith("@g.us")) return false;
   if (!reply || !claimPermission(reply.requestId, chatId)) return false;
   void mcp.notification({
     method: "notifications/claude/channel/permission",
@@ -3570,7 +3992,11 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
                   type: "array",
                   items: { type: "string" },
                   description:
-                    "Absolute file paths to attach. Images send as photos, videos as video, .mp3/.m4a as audio, and an Ogg Opus .ogg/.opus as a voice note (Cloud API: .ogg as plain audio); other types as documents. Max 16MB each.",
+                    `Absolute file paths to attach. Images send as photos, videos as video, .mp3/.m4a as audio, and an Ogg Opus .ogg/.opus as a voice note (Cloud API: .ogg as plain audio); other types as documents. ${
+                      PROVIDER === "cloud-api"
+                        ? "Max 16MB each."
+                        : "Max 100MB each; anything over 16MB, a video or photo included, goes as a document."
+                    }`,
                 },
               },
               required: ["chat_id", "text"],
@@ -3855,6 +4281,78 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
       },
 );
 
+/** Why a call must not go to a primary of an older version, or null. That
+ *  version answers with every group's messages and sends any file anywhere, so
+ *  what it cannot be asked to hold back is not asked for at all. */
+function olderPrimaryRefusal(
+  relay: IpcRelay,
+  tool: string,
+  args: Record<string, unknown>,
+): string | null {
+  if (!groupRoutes.active || relay.holdsRoutes()) return null;
+  const why =
+    "the session that holds the WhatsApp connection runs an older version of this plugin, which cannot keep one session's group from another. Restart that session (or close it), then try again";
+  const view = groupRoutes.now();
+  const reads = [
+    "catch_up",
+    "unreplied",
+    "wait_for_messages",
+    "download_attachment",
+    "group_roster",
+  ];
+  if (reads.includes(tool)) return view.holdsAnyFrom(SESSION_ID) ? why : null;
+  if (tool !== "reply") return null;
+  const files = Array.isArray(args.files) && args.files.length > 0;
+  if (!files && !args.reply_to) return null;
+  // A quote can carry another chat's message, so with a tied group about it is
+  // as unchecked there as a file is.
+  const toTied = view.routeOf(String(args.chat_id ?? "")) !== null;
+  if (files && toTied) return `no file can be sent to this group: ${why}`;
+  if (args.reply_to && (toTied || view.holdsAnyFrom(SESSION_ID)))
+    return `reply_to cannot be checked: ${why}, or send it without reply_to`;
+  return null;
+}
+
+/** Refuses a tool that would show a session something of a group that is not
+ *  its own, with the two things it may know. */
+function assertReadable(chatId: string, caller: string): void {
+  const held = groupRoutes.now().heldFrom(chatId, caller);
+  if (!held) return;
+  const waiting = getUnreplied().filter((m) => m.chat_id === chatId).length;
+  throw new Error(
+    `this group ${heldReason(held)}. ${waiting} message(s) waiting; nothing of it is shown here`,
+  );
+}
+
+/** Refuses to point at another chat's message when either chat is a tied
+ *  group. A quote carries the quoted message along, text and media, and a
+ *  reaction its key, so pointing across would be a way around both walls: out
+ *  of the group for its text, into it for a file from outside its folder. */
+function assertSameChat(
+  key: WAMessageKey | null | undefined,
+  chatId: string,
+): void {
+  const from = key?.remoteJid;
+  if (!from || from === chatId) return;
+  const view = groupRoutes.now();
+  if (view.routeOf(chatId) !== null || view.routeOf(from) !== null)
+    throw new Error("that message id is from another chat");
+}
+
+/** The ids a send into this chat answers: what waits there now. In a tied
+ *  group only what its sender has seen (seenBy): nothing for a session it does
+ *  not belong to, and for its own not what came in while that one was away. */
+function answeredBy(chatId: string, caller: string): Set<string> {
+  const view = groupRoutes.now();
+  if (view.heldFrom(chatId, caller)) return new Set();
+  const seen = view.routeOf(chatId) ? (seenBy.get(caller) ?? new Set()) : null;
+  return new Set(
+    getUnreplied()
+      .filter((m) => m.chat_id === chatId && (!seen || seen.has(m.id)))
+      .map((m) => m.id),
+  );
+}
+
 // Wrapped below so every result carries the unreplied count: a client that
 // cannot be pushed to still learns there is traffic, on its next tool call,
 // whatever that call was.
@@ -3868,6 +4366,9 @@ const handleToolCall = async (
     params: { name: string; arguments?: unknown };
   },
   seen: Set<string>,
+  // The session that asked (WHATSAPP_SESSION_ID), "" when it has no id. What
+  // it may read of a tied group depends on this and nothing else.
+  caller: string,
 ): Promise<CallToolResult> => {
   const args = (req.params.arguments ?? {}) as Record<string, unknown>;
   try {
@@ -3877,6 +4378,8 @@ const handleToolCall = async (
     // CallToolRequestSchema wrapper below, from the shared message log - not
     // by the primary, so it is never appended twice.
     if (ipcRelay) {
+      const refusal = olderPrimaryRefusal(ipcRelay, req.params.name, args);
+      if (refusal) throw new Error(refusal);
       return asCallToolResult(
         await ipcRelay.call(req.params.name, args),
         req.params.name,
@@ -3957,11 +4460,12 @@ const handleToolCall = async (
         // see markReplied. Anything that lands in this chat from here on is
         // NOT covered by this reply and must stay unreplied.
         const typingMark = typing.generation();
-        const repliedIds = new Set(
-          getUnreplied()
-            .filter((m) => m.chat_id === chat_id)
-            .map((m) => m.id),
-        );
+        const repliedIds = answeredBy(chat_id, caller);
+
+        const quotedMsg = reply_to
+          ? messageProtoStore.get(reply_to)
+          : undefined;
+        assertSameChat(quotedMsg?.key, chat_id);
 
         let mentionJids = normalizeMentionJids(
           rawMentions.filter((m) => !isAllToken(m)),
@@ -4029,20 +4533,17 @@ const handleToolCall = async (
           }
         }
 
+        // All of them, before anything is sent. Each is opened and checked
+        // again when its turn comes; this only spares the chat a text whose
+        // files were never going to follow.
         for (const f of files) {
-          assertSendable(f);
+          closeSync(openToSend(f, chat_id).fd);
           if (
             sock instanceof CloudApiSocket &&
             [".mov", ".avi", ".gif", ".wav"].includes(extname(f).toLowerCase())
           ) {
             throw new Error(
               "Cloud API does not accept this media format; use MP4 video, JPEG/PNG images or MP3/OGG audio",
-            );
-          }
-          const st = statSync(f);
-          if (st.size > MAX_ATTACHMENT_BYTES) {
-            throw new Error(
-              `file too large: ${f} (${(st.size / 1024 / 1024).toFixed(1)}MB, max 16MB)`,
             );
           }
         }
@@ -4057,16 +4558,10 @@ const handleToolCall = async (
         const docThreshold = access.docModeThreshold ?? 0;
         const sentIds: string[] = [];
 
-        const quotedMsg = reply_to
-          ? messageProtoStore.get(reply_to)
-          : undefined;
-
         // Document mode: send as file attachment when text is very long
         if (docThreshold > 0 && text.length > docThreshold) {
           const hasMarkdown = /[#*_`~\[\]]/.test(text);
           const ext = hasMarkdown ? ".md" : ".txt";
-          const docPath = join(INBOX_DIR, `reply-${Date.now()}${ext}`);
-          writeFileSync(docPath, text);
           const preview = markdownToWhatsApp(
             text.slice(0, 200) + (text.length > 200 ? "…" : ""),
           );
@@ -4097,7 +4592,7 @@ const handleToolCall = async (
           );
           if (sent?.key?.id) sentIds.push(sent.key.id);
           const docSent = await sendTracked(chat_id, {
-            document: readFileSync(docPath),
+            document: Buffer.from(text),
             fileName: `response${ext}`,
             mimetype:
               sock instanceof CloudApiSocket
@@ -4107,7 +4602,6 @@ const handleToolCall = async (
                   : "text/plain",
           });
           if (docSent?.key?.id) sentIds.push(docSent.key.id);
-          rmSync(docPath, { force: true });
         } else {
           const chunks = chunk(text, limit, mode);
 
@@ -4130,7 +4624,12 @@ const handleToolCall = async (
 
         // Files as separate messages
         for (const f of files) {
-          const content = fileMessage(f, readFileSync(f), PROVIDER);
+          const file = openToSend(f, chat_id);
+          const stream =
+            file.size > MAX_MEDIA_BYTES ? streamOpened(file) : undefined;
+          const content = stream
+            ? largeFileMessage(f, stream)
+            : fileMessage(f, readOpened(file), PROVIDER);
           // "recording audio…" while a voice note uploads. Cleared in a
           // finally: a failed upload must not leave it up until the cap.
           const voiceNote = "ptt" in content && content.ptt === true;
@@ -4139,6 +4638,8 @@ const handleToolCall = async (
           try {
             sent = await sendTracked(chat_id, content);
           } finally {
+            // Closes the file when the send failed before it was read.
+            stream?.destroy();
             if (voiceNote) typing.stop(chat_id, true, recordingGen);
           }
           if (sent?.key?.id) sentIds.push(sent.key.id);
@@ -4146,8 +4647,10 @@ const handleToolCall = async (
 
         markReplied(chat_id, repliedIds);
         // Answered: take "typing…" down now rather than at the cap, unless a
-        // newer inbound message restarted it while this was sending.
-        typing.stop(chat_id, false, typingMark);
+        // newer inbound message restarted it while this was sending. Not by a
+        // session writing into another one's group: that one is still at work.
+        if (!groupRoutes.now().heldFrom(chat_id, caller))
+          typing.stop(chat_id, false, typingMark);
 
         // Log the outbound reply for catch_up — full original text once, not per chunk
         const outText =
@@ -4190,11 +4693,7 @@ const handleToolCall = async (
         // Snapshot before the await, same as `reply`: a poll answers what was
         // waiting when it was sent, not what lands while it is in flight.
         const typingMark = typing.generation();
-        const pollRepliedIds = new Set(
-          getUnreplied()
-            .filter((m) => m.chat_id === chat_id)
-            .map((m) => m.id),
-        );
+        const pollRepliedIds = answeredBy(chat_id, caller);
         // Generated here rather than left to Baileys, so the secret every
         // vote is sealed with is known before the send, whatever the returned
         // message does or does not carry.
@@ -4222,7 +4721,8 @@ const handleToolCall = async (
         );
         savePolls();
         markReplied(chat_id, pollRepliedIds);
-        typing.stop(chat_id, false, typingMark);
+        if (!groupRoutes.now().heldFrom(chat_id, caller))
+          typing.stop(chat_id, false, typingMark);
         const pollGroupName = chat_id.endsWith("@g.us")
           ? await resolveGroupName(chat_id)
           : undefined;
@@ -4265,6 +4765,7 @@ const handleToolCall = async (
           args.chat_id as string,
           args.message_id as string,
         );
+        assertSameChat(key, args.chat_id as string);
         await sendTracked(args.chat_id as string, {
           react: { text: args.emoji as string, key },
         });
@@ -4283,6 +4784,9 @@ const handleToolCall = async (
           })
           .parse(args);
         assertAllowedChat(chat_id);
+        // Another session's group must not look attended by this one, nor its
+        // own "typing…" be taken down.
+        assertReadable(chat_id, caller);
         if (!sock) throw new Error("WhatsApp not connected");
         typing.set(chat_id, state);
         return {
@@ -4308,6 +4812,7 @@ const handleToolCall = async (
           throw new Error(
             "Message not found in store — it may have expired. Ask the sender to resend.",
           );
+        assertReadable(proto.key.remoteJid ?? "", caller);
 
         const buffer = await downloadChannelMedia(proto);
         if (!buffer || buffer.length === 0)
@@ -4338,6 +4843,7 @@ const handleToolCall = async (
           args.message_id as string,
           true,
         );
+        assertSameChat(editKey, args.chat_id as string);
         await sendTracked(args.chat_id as string, {
           text: args.text as string,
           edit: editKey,
@@ -4355,6 +4861,8 @@ const handleToolCall = async (
         const chatId = args.chat_id as string;
         const messageId = args.message_id as string;
         assertAllowedChat(chatId);
+        // Blue ticks for something this session was never shown would be false.
+        assertReadable(chatId, caller);
         if (!sock || sock instanceof CloudApiSocket)
           throw new Error("WhatsApp not connected");
         const stored = messageKeyStore.get(messageId);
@@ -4406,11 +4914,19 @@ const handleToolCall = async (
           const groupCount = Object.keys(access.groups).length;
           if (groupCount > 0) {
             lines.push(`Active groups: ${groupCount}`);
+            const view = groupRoutes.now();
             for (const [gid, policy] of Object.entries(access.groups)) {
               const hasConfig = existsSync(groupConfigPath(gid));
               const hasMemory = existsSync(groupMemoryPath(gid));
+              const route = view.routeOf(gid);
+              const held = view.heldFrom(gid, caller);
+              const whose = held
+                ? `, ${heldReason(held)}`
+                : route && route !== "unknown"
+                  ? `, belongs to this session, files for it from ${route.files ?? "nowhere (no folder is chosen)"}`
+                  : "";
               lines.push(
-                `  ${gid}: mention=${policy.requireMention ?? false}, config=${hasConfig}, memory=${hasMemory}`,
+                `  ${gid}: mention=${policy.requireMention ?? false}, config=${hasConfig}, memory=${hasMemory}${whose}`,
               );
             }
           }
@@ -4437,32 +4953,35 @@ const handleToolCall = async (
         // and resetTimeoutOnProgress is off by default, so an over-long wait is
         // cancelled client-side rather than answered. The margin covers the
         // re-check tick and any client configured tighter than the default.
-        const arrived = await waitForUnreplied(40_000, seen);
+        const arrived = await waitForUnreplied(40_000, seen, caller);
+        noteFor(seenBy, caller, arrived.map((m) => m.id));
+        const { held } = unrepliedFor(caller);
         // Not "new": the first call on a connection hands over the backlog.
         const text = arrived.length
           ? `${arrived.length} unreplied message(s) not yet handed to this connection:\n\n${formatMessages(arrived)}`
           : "No new messages in the last 40 seconds. Call again to keep waiting.";
-        return { content: [{ type: "text", text }] };
+        return {
+          content: [{ type: "text", text: [text, ...held].join("\n\n") }],
+        };
       }
 
       case "unreplied": {
         const filterChat = args.chat_id as string | undefined;
-        let unreplied = getUnreplied();
-        if (filterChat)
-          unreplied = unreplied.filter((m) => m.chat_id === filterChat);
-        if (unreplied.length === 0) {
-          return {
-            content: [{ type: "text", text: "No unreplied messages." }],
-          };
-        }
-        const summary = formatMessages(unreplied);
+        const { entries: unreplied, held } = unrepliedFor(caller, filterChat);
+        // The ones formatMessages renders.
+        noteFor(
+          seenBy,
+          caller,
+          [...unreplied]
+            .sort(byTs)
+            .slice(-MAX_CATCH_UP_LIMIT)
+            .map((m) => m.id),
+        );
+        const text = unreplied.length
+          ? `${unreplied.length} unreplied message(s):\n\n${formatMessages(unreplied)}`
+          : "No unreplied messages.";
         return {
-          content: [
-            {
-              type: "text",
-              text: `${unreplied.length} unreplied message(s):\n\n${summary}`,
-            },
-          ],
+          content: [{ type: "text", text: [text, ...held].join("\n\n") }],
         };
       }
 
@@ -4510,6 +5029,9 @@ const handleToolCall = async (
         // session no longer reads every letter in the mailbox aloud.
         const counts: ChatCount[] = [];
         const access = want ? null : loadAccess();
+        // Groups that belong to another session: named, counted, never shown.
+        const view = groupRoutes.now();
+        const heldLines: string[] = [];
         // UNIQUENESS, not a length floor. Resolved up front over every chat, so
         // an ambiguous `chat` asks which one is meant instead of printing
         // several rooms' full text - the owner's Q5 answer, and the only thing
@@ -4530,6 +5052,12 @@ const handleToolCall = async (
         }
         for (const [chatId, { entries, unreplied }] of byChat) {
           const name = chatDisplayName(entries, chatId);
+          const held = view.heldFrom(chatId, caller);
+          if (held) {
+            if (want ? chosen?.chatId === chatId : unreplied > 0)
+              heldLines.push(heldLine(name, held, unreplied));
+            continue;
+          }
           if (!want) {
             // A listed chat always has unreplied > 0, and unreplied only ever
             // counts ROUTED inbound lines, so in a mention-gated group a
@@ -4558,12 +5086,14 @@ const handleToolCall = async (
           // exact follow-up call is the difference between a warning and a
           // dead end.
           const shown = entries.filter((e) => awaitingReply(e)).length;
+          noteFor(seenBy, caller, entries.map((e) => e.id));
+          const onlySeen = view.routeOf(chatId) !== null;
           const hidden = unreplied > shown ? unreplied - shown : 0;
           const header = `=== ${name} (chat_id=${chatId})${
             unreplied
               ? ` — ${unreplied} unreplied` +
                 (hidden
-                  ? ` (${hidden} of them NOT shown below - the window keeps the NEWEST waiting messages, so the hidden ones are the OLDEST. ${unreplied <= MAX_CATCH_UP_LIMIT ? `To see them all first, call catch_up again with chat="${chatId}" and limit=${unreplied}.` : `More are waiting than one call can show (ceiling ${MAX_CATCH_UP_LIMIT}); call catch_up with chat="${chatId}" and limit=${MAX_CATCH_UP_LIMIT} and expect ${unreplied - MAX_CATCH_UP_LIMIT} to remain unseen.`} Replying marks all ${unreplied} answered, shown or not)`
+                  ? ` (${hidden} of them NOT shown below - the window keeps the NEWEST waiting messages, so the hidden ones are the OLDEST. ${unreplied <= MAX_CATCH_UP_LIMIT ? `To see them all first, call catch_up again with chat="${chatId}" and limit=${unreplied}.` : `More are waiting than one call can show (ceiling ${MAX_CATCH_UP_LIMIT}); call catch_up with chat="${chatId}" and limit=${MAX_CATCH_UP_LIMIT} and expect ${unreplied - MAX_CATCH_UP_LIMIT} to remain unseen.`} ${onlySeen ? "Replying marks only what you were shown answered" : `Replying marks all ${unreplied} answered, shown or not`})`
                   : `, all shown below; replying marks these ${unreplied} answered (a message arriving before you reply is NOT included - reply snapshots the list as it stood when it started)`)
               : ""
           } ===`;
@@ -4586,7 +5116,8 @@ const handleToolCall = async (
               // the caller is told which chats matched, with the ids, so they
               // can ask or pick. Falling through to "no chat on record" here
               // would hide a real match behind a wrong answer.
-              ambiguous || `No chat on record matching "${want}".`
+              ambiguous ||
+              (heldLines.length ? "" : `No chat on record matching "${want}".`)
           : // "Nothing waiting" and "nothing on record at all" are different
             // answers and only one of them is reassuring. An empty log means a
             // fresh install - or a bridge silently receiving nothing, which is
@@ -4596,6 +5127,8 @@ const handleToolCall = async (
             (byChat.size === 0
               ? "No chat activity on record."
               : "Nothing waiting.");
+        if (heldLines.length)
+          text = [text, heldLines.join("\n")].filter(Boolean).join("\n\n");
         // Coming back after a while, the rooms whose activity aged out
         // entirely are the ones you cannot see at all - so say they existed
         // rather than let an empty list read as silence.
@@ -4613,6 +5146,9 @@ const handleToolCall = async (
               .filter(([, b]) => b.unreplied > 0)
               .map(([id]) => agedOutKey(id)),
           );
+          // What aged out in another session's group is that session's to hear.
+          for (const id of [...byChat.keys(), ...view.tied()])
+            if (view.heldFrom(id, caller)) visible.add(agedOutKey(id));
           const aged = agedOutLine(
             countAgedOut(loadAgedOut(), visible),
             LOG_TTL_MS / DAY_MS,
@@ -4624,9 +5160,28 @@ const handleToolCall = async (
         }
         try {
           if (existsSync(TASKS_FILE)) {
+            // A task from another session's group says what was asked there.
+            const heldGroups = [
+              ...new Set([
+                ...Object.keys(loadAccess().groups),
+                ...view.tied(),
+                ...byChat.keys(),
+              ]),
+            ].filter((id) => view.heldFrom(id, caller));
             const open = readFileSync(TASKS_FILE, "utf8")
               .split("\n")
-              .filter((l) => l.trimStart().startsWith("- [ ]"));
+              .filter((l) => l.trimStart().startsWith("- [ ]"))
+              .filter(
+                (l) =>
+                  !heldGroups.some((id) =>
+                    taskNames(l, [
+                      id,
+                      groupNameCache[id],
+                      groupsMeta[id]?.name,
+                      chatDisplayName(byChat.get(id)?.entries ?? [], id),
+                    ]),
+                  ),
+              );
             if (open.length) {
               text += `\n\nOpen tasks (~/.whatsapp-channel/tasks.md):\n${open.join("\n")}`;
             }
@@ -4643,7 +5198,10 @@ const handleToolCall = async (
           content: [
             {
               type: "text",
-              text: formatGroupList(groups, access.groups),
+              text: formatGroupList(groups, access.groups, (id) => {
+                const held = groupRoutes.now().heldFrom(id, caller);
+                return held ? heldReason(held) : undefined;
+              }),
             },
           ],
         };
@@ -4657,6 +5215,7 @@ const handleToolCall = async (
         if (!policy) {
           throw new Error(`chat ${chat_id} is not an allowlisted group`);
         }
+        assertReadable(chat_id, caller);
         if (!policy.roster) {
           throw new Error(
             `roster access is not granted for this group — run ${WIZARD_CMD} (or "group add --roster") to grant it`,
@@ -4745,8 +5304,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   // socket. Same shape the startup stub used to return (no isError, no
   // unreplied suffix), so nothing downstream changes.
   if (degraded()) return { content: [{ type: "text", text: conflictReason }] };
-  const result = await handleToolCall(req, stdioSeen);
-  const pending = getUnreplied().length;
+  const result = await handleToolCall(req, stdioSeen, SESSION_ID);
+  // Only what this session may read: a count it can do nothing about would
+  // send it looking, on every call.
+  const pending = unrepliedFor(SESSION_ID).entries.length;
   const last = result.content?.[result.content.length - 1];
   // Not on the tools that just returned those very messages. The counts-only
   // catch_up is one of them - it reports exactly this number, so appending a
@@ -4776,13 +5337,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
 await mcp.connect(new StdioServerTransport());
 mcpReady = true;
-for (const n of pendingSecondaryNotifications.splice(0)) {
-  void mcp.notification(n).catch((err) => {
-    logDiag(
-      `${LOG_PREFIX}: ipc: failed to re-emit queued notification: ${err}\n`,
-    );
-  });
-}
+for (const n of pendingSecondaryNotifications.splice(0))
+  emitRelayed(n.method, n.params);
 
 // ─── Shutdown ──────────────────────────────────────────────────────────
 
@@ -4810,7 +5366,7 @@ function shutdown(): void {
   try {
     ipcServer?.close();
   } catch {}
-  for (const s of secondarySockets) {
+  for (const s of secondarySockets.keys()) {
     try {
       s.destroy();
     } catch {}
@@ -5372,20 +5928,9 @@ async function handlePollVote(
         : {}),
     },
   };
-  if (!withholdFromSession(notifyParams, SELF_CHAT_HANDLER, SESSION_NAME))
-    mcp
-      .notification({
-        method: "notifications/claude/channel",
-        params: notifyParams,
-      })
-      .catch((err) => {
-        logDiag(
-          `${LOG_PREFIX}: failed to deliver poll vote to Claude: ${err}\n`,
-        );
-      });
-  broadcastToSecondaries("notifications/claude/channel", notifyParams);
+  const handed = handOut(notifyParams, { everyone: true, what: "poll vote" });
   // A vote is a follow-up for the agent like any inbound message.
-  if (TYPING_LOOP_MS > 0) typing.start(chatJid);
+  if (TYPING_LOOP_MS > 0 && handed) typing.start(chatJid);
 }
 
 async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
@@ -5584,7 +6129,11 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   // Every block below that ACTS on a message is skipped for a replayed
   // backlog message: the pile from while we were offline is read, never
   // answered (see the messages.upsert handler).
-  if (!backlog && text.trim().toLowerCase() === "/new") {
+  //
+  // Attended: see isAttended. For a tied group whose session is away, "context
+  // cleared" would be untrue, so /new waits in the log like any other message.
+  const attended = isAttended(remoteJid);
+  if (!backlog && attended && text.trim().toLowerCase() === "/new") {
     if (sock) {
       await sendTracked(remoteJid, {
         text: "🔄 Context cleared. Starting fresh.",
@@ -5617,23 +6166,19 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
           : {}),
       },
     };
-    if (!withholdFromSession(newParams, SELF_CHAT_HANDLER, SESSION_NAME))
-      mcp
-        .notification({
-          method: "notifications/claude/channel",
-          params: newParams,
-        })
-        .then(() => {
-          if (newReadKey && sock && !(sock instanceof CloudApiSocket))
-            sock.readMessages([newReadKey]).catch((err) => {
-              logDiag(`${LOG_PREFIX}: read receipt failed: ${err}\n`);
-            });
-        })
-        .catch(() => {});
     // The self-chat's own session may be a secondary, and it is the one whose
-    // context /new is about. Other chats keep the old primary-only /new.
-    if (selfChat)
-      broadcastToSecondaries("notifications/claude/channel", newParams);
+    // context /new is about. Other chats keep the old primary-only /new, except
+    // a tied group (handOut).
+    handOut(newParams, {
+      everyone: selfChat,
+      what: "/new",
+      onHanded: () => {
+        if (newReadKey && sock && !(sock instanceof CloudApiSocket))
+          sock.readMessages([newReadKey]).catch((err) => {
+            logDiag(`${LOG_PREFIX}: read receipt failed: ${err}\n`);
+          });
+      },
+    });
     return;
   }
 
@@ -5649,7 +6194,7 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
 
   // Ack reaction
   const sendAck = () => {
-    if (!backlog && access.ackReaction && sock && messageId) {
+    if (!backlog && attended && access.ackReaction && sock && messageId) {
       void sendTracked(remoteJid, {
         react: { text: access.ackReaction, key: msg.key },
       }).catch(() => {});
@@ -5678,8 +6223,8 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   // never delivered or answered (the check after media handling undoes it).
   const typingWasUp = typing.isActive(remoteJid);
   const typingRoutable =
-    !backlog && !!(text || media) && !selfChatAwaitingTranscript;
-  if (sock && !backlog && !selfChatAwaitingTranscript) {
+    !backlog && attended && !!(text || media) && !selfChatAwaitingTranscript;
+  if (sock && !backlog && attended && !selfChatAwaitingTranscript) {
     if (typingRoutable && TYPING_LOOP_MS > 0) typing.start(remoteJid);
     else void sock.sendPresenceUpdate("composing", remoteJid).catch(() => {});
   }
@@ -5891,24 +6436,20 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
     backlog,
     key: msg.key,
   });
-  // Not into this session when the self-chat belongs to another one; the
-  // secondaries decide for themselves below.
-  if (!withholdFromSession(notifyParams, SELF_CHAT_HANDLER, SESSION_NAME))
-    mcp
-      .notification({
-        method: "notifications/claude/channel",
-        params: notifyParams,
-      })
-      .then(() => {
-        if (readKey && sock && !(sock instanceof CloudApiSocket))
-          sock.readMessages([readKey]).catch((err) => {
-            logDiag(`${LOG_PREFIX}: read receipt failed: ${err}\n`);
-          });
-      })
-      .catch((err) => {
-        logDiag(`${LOG_PREFIX}: failed to deliver inbound to Claude: ${err}\n`);
-      });
-  broadcastToSecondaries("notifications/claude/channel", notifyParams);
+  const handed = handOut(notifyParams, {
+    everyone: true,
+    what: "inbound",
+    onHanded: () => {
+      if (readKey && sock && !(sock instanceof CloudApiSocket))
+        sock.readMessages([readKey]).catch((err) => {
+          logDiag(`${LOG_PREFIX}: read receipt failed: ${err}\n`);
+        });
+    },
+  });
+  // The group's session left while a voice note was transcribed: nobody is
+  // working on this.
+  if (!handed && groupRoutes.now().routeOf(remoteJid) !== null)
+    typing.stop(remoteJid);
   // Handed to the agent: "typing…" stays up (started before media handling)
   // until it replies here (the reply tool stops it) or
   // WHATSAPP_TYPING_MAX_MINUTES runs out.
@@ -6110,6 +6651,9 @@ async function handlePermissionReactions(
     if (!key.id) continue;
     const pending = permissionMessageMap.get(key.id);
     if (!pending) continue;
+    // Same rule as tryClaimPermissionReply.
+    if (groupRoutes.active && reaction.key?.remoteJid?.endsWith("@g.us"))
+      continue;
     const emoji = reaction.text;
     const isApprove = ["👍", "✅", "👌", "🆗"].includes(emoji);
     const isDeny = ["👎", "❌", "🚫", "✋"].includes(emoji);

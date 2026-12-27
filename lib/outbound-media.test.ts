@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { fileMessage, isOggOpus, mimeForExt } from "./outbound-media";
+import { Readable } from "node:stream";
+import {
+  fileMessage,
+  isOggOpus,
+  largeFileMessage,
+  maxFileBytes,
+  mimeForExt,
+} from "./outbound-media";
 
 // The first Ogg page of a stream: "OggS", 22 bytes of header fields, the
 // segment count, the segment table, then the codec's identification packet.
@@ -142,5 +149,28 @@ describe("mimeForExt", () => {
   test("is case-insensitive and falls back to octet-stream", () => {
     expect(mimeForExt(".PDF")).toBe("application/pdf");
     expect(mimeForExt(".xyz")).toBe("application/octet-stream");
+  });
+});
+
+describe("a file over WhatsApp's media limit", () => {
+  test.each([
+    ["/tmp/film.mp4", "video/mp4"],
+    ["/tmp/Film.MOV", "video/quicktime"],
+    ["/tmp/scan.png", "image/png"],
+    ["/tmp/set.mp3", "audio/mpeg"],
+    ["/tmp/book.pdf", "application/pdf"],
+    ["/tmp/raw.bin", "application/octet-stream"],
+  ])("%s goes as a document of its own type", (path, mimetype) => {
+    const stream = Readable.from(["x"]);
+    expect(largeFileMessage(path, stream)).toEqual({
+      document: { stream },
+      fileName: path.slice(5),
+      mimetype,
+    });
+  });
+
+  test("100 MB on a linked device, 16 MB through Cloud API", () => {
+    expect(maxFileBytes("baileys")).toBe(100 * 1024 * 1024);
+    expect(maxFileBytes("cloud-api")).toBe(16 * 1024 * 1024);
   });
 });
