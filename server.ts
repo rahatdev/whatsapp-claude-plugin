@@ -727,7 +727,11 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
   // both the error path above and a normal disconnect - no separate
   // error-path removal needed. A no-op delete() before the socket ever
   // authed (never added) is harmless.
-  socket.on("close", () => secondarySockets.delete(socket));
+  socket.on("close", () => {
+    secondarySockets.delete(socket);
+    if (routesNamedBy.delete(socket) && groupRoutes.forgetUnread(namedRoutes()))
+      tellRoutes();
+  });
   socket.on("data", (chunk: string) => {
     if (!authed) {
       preAuthBytes += Buffer.byteLength(chunk, "utf8");
@@ -740,7 +744,12 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
         }
         authed = true;
         caller = typeof msg.session === "string" ? msg.session.trim() : "";
-        learnRoutes(msg.routes);
+        // A session that connects anew may be a new process under its old id,
+        // which has seen nothing yet.
+        seenBy.delete(caller);
+        toldAbout.delete(caller);
+        waitingKey = "";
+        learnRoutes(socket, msg.routes);
         // Before the ack, so the secondary knows them by the time it is up. It
         // also tells it that this primary holds groups back at all: an older
         // one never sends this (see olderPrimaryRefusal). A version that does
@@ -822,6 +831,27 @@ type ChannelParams = {
   meta: { chat_id: string } & Record<string, unknown>;
 };
 
+// What each session has been handed or shown of the groups that are tied to it,
+// by message id. A tied group's message can arrive while its session is away,
+// between two connections or before the group was its own, and then nobody is
+// handed it. So a reply there answers only what its sender has seen, and
+// tellWhatWaits says that there is more. Kept while a message is unreplied.
+const seenBy = new Map<string, Set<string>>();
+// Messages handed to nobody, or already told about, for tellWhatWaits.
+const handedToNobody = new Set<string>();
+const toldAbout = new Map<string, Set<string>>();
+
+function noteFor(
+  notes: Map<string, Set<string>>,
+  session: string,
+  ids: Iterable<string>,
+): void {
+  if (!groupRoutes.active) return;
+  const known = notes.get(session) ?? new Set<string>();
+  for (const id of ids) known.add(id);
+  notes.set(session, known);
+}
+
 /** Hands one chat's notification to the sessions that may have it. EVERY
  *  notification that comes out of a chat goes through here - messages, votes,
  *  /new, cron - because a path of its own is a path around the routes. They
@@ -831,7 +861,7 @@ type ChannelParams = {
  *  `everyone` false is the older rule for /new and cron, the primary's session
  *  alone. A tied group overrides it: its session is the one that needs them,
  *  whichever process holds the connection. `onHanded` runs once a session has
- *  it. */
+ *  it. Returns whether any session was handed it. */
 function handOut(
   params: ChannelParams,
   {
@@ -839,10 +869,11 @@ function handOut(
     what,
     onHanded,
   }: { everyone: boolean; what: string; onHanded?: () => void },
-): void {
+): boolean {
   const view = groupRoutes.now();
   const chat = params.meta.chat_id;
   const tied = view.routeOf(chat) !== null;
+  const id = String(params.meta.message_id ?? "");
   // Not into this session when the self-chat belongs to another one either;
   // the secondaries decide that for themselves.
   const mine =
@@ -855,15 +886,86 @@ function handOut(
       .catch((err) => {
         logDiag(`${LOG_PREFIX}: failed to deliver ${what} to Claude: ${err}\n`);
       });
-  if (!everyone && !tied) return;
+  if (mine) noteFor(seenBy, SESSION_ID, [id]);
+  if (!everyone && !tied) return mine;
   const frame = encode({ type: "notify", method: CHANNEL_METHOD, params });
   let handed = false;
   for (const [s, session] of secondarySockets) {
     if (s.destroyed || view.heldFrom(chat, session) !== null) continue;
     s.write(frame);
+    noteFor(seenBy, session, [id]);
     handed = true;
   }
   if (tied && handed && !mine) onHanded?.();
+  if (tied && !handed && !mine) handedToNobody.add(id);
+  return mine || handed;
+}
+
+const WAITING_TICK_MS = 5000;
+let waitingKey = "";
+
+/** Tells a session, once and by number only, that messages wait in its group
+ *  which it was never handed. Looked at every few seconds rather than at each
+ *  event that can cause it: its session coming back, a route that now names
+ *  it, a backlog, the connection moving, a routes file that became readable. */
+function tellWhatWaits(): void {
+  if (!groupRoutes.active) return;
+  const view = groupRoutes.now();
+  const here = new Set([SESSION_ID]);
+  for (const [s, session] of secondarySockets)
+    if (!s.destroyed) here.add(session);
+  let log = "";
+  try {
+    const s = statSync(MESSAGE_LOG);
+    log = `${s.size}:${s.mtimeMs}`;
+  } catch {}
+  const key = JSON.stringify([
+    log,
+    [...here],
+    view.unreadable,
+    view.tied().map((id) => [id, view.routeOf(id)]),
+  ]);
+  if (key === waitingKey) return;
+  waitingKey = key;
+
+  const waiting = getUnreplied();
+  const live = new Set(waiting.map((m) => m.id));
+  for (const ids of [handedToNobody, ...seenBy.values(), ...toldAbout.values()])
+    for (const id of ids) if (!live.has(id)) ids.delete(id);
+
+  const unseen = new Map<string, { to: string; ids: string[] }>();
+  for (const m of waiting) {
+    const route = view.routeOf(m.chat_id);
+    if (route === "unknown") continue;
+    // A group that is free again (the file was unreadable, the tie is gone) is
+    // told to everybody, and only of what nobody was handed.
+    if (route === null && !handedToNobody.has(m.id)) continue;
+    const to = route ? route.session : "";
+    if (to === null || (route && !here.has(to))) continue;
+    if (route && seenBy.get(to)?.has(m.id)) continue;
+    if (toldAbout.get(to)?.has(m.id)) continue;
+    const chat = unseen.get(m.chat_id) ?? { to, ids: [] };
+    chat.ids.push(m.id);
+    unseen.set(m.chat_id, chat);
+  }
+  for (const [chat, { to, ids }] of unseen) {
+    noteFor(toldAbout, to, ids);
+    handOut(
+      {
+        content: `[Waiting] ${ids.length} message(s) wait in this group that you may not have been handed. Call catch_up with chat="${chat}" to read them before you answer there.`,
+        meta: {
+          chat_id: chat,
+          message_id: `waiting-${Date.now()}`,
+          user: "WhatsApp Channel",
+          user_id: "system",
+          ts: new Date().toISOString(),
+          chat_type: "group",
+          group_name: groupNameCache[chat] ?? chat,
+        },
+      },
+      { everyone: true, what: "waiting notice" },
+    );
+  }
 }
 
 /** Whether any session would be handed this chat's messages right now. False
@@ -877,11 +979,25 @@ function isAttended(chatId: string): boolean {
   return false;
 }
 
+// Which of the sessions connected now named which file.
+const routesNamedBy = new Map<NetSocket, string>();
+const namedRoutes = () =>
+  new Set([
+    ...routesNamedBy.values(),
+    ...(OWN_ROUTES_FILE ? [OWN_ROUTES_FILE] : []),
+  ]);
+
 /** A session sharing this connection named a routes file. Everybody on it is
  *  held to that file from here on, those already connected included. */
-function learnRoutes(file: unknown): void {
+function learnRoutes(socket: NetSocket, file: unknown): void {
+  if (typeof file !== "string") return;
+  routesNamedBy.set(socket, resolve(file.trim()));
   if (!groupRoutes.add(file)) return;
   logDiag(`${LOG_PREFIX}: a session on this connection named a routes file\n`);
+  tellRoutes();
+}
+
+function tellRoutes(): void {
   const frame = encode({ type: "routes", files: groupRoutes.paths() });
   for (const s of secondarySockets.keys()) if (!s.destroyed) s.write(frame);
 }
@@ -1107,7 +1223,11 @@ function connectToPrimary(
           // Left out when there is nothing to say; an older primary reads the
           // token and ignores the rest.
           ...(SESSION_ID ? { session: SESSION_ID } : {}),
-          ...(OWN_ROUTES_FILE ? { routes: OWN_ROUTES_FILE } : {}),
+          // A primary drops a connection whose first message is over 4096
+          // bytes; a path that long is not worth the connection.
+          ...(OWN_ROUTES_FILE && Buffer.byteLength(OWN_ROUTES_FILE) < 3000
+            ? { routes: OWN_ROUTES_FILE }
+            : {}),
         }),
       );
     });
@@ -1145,8 +1265,15 @@ function connectToPrimary(
         }
         if (msg.type === "routes") {
           primaryHoldsRoutes = true;
-          if (Array.isArray(msg.files))
+          if (Array.isArray(msg.files)) {
             for (const file of msg.files) groupRoutes.add(file);
+            groupRoutes.forgetUnread(
+              new Set([
+                ...msg.files,
+                ...(OWN_ROUTES_FILE ? [OWN_ROUTES_FILE] : []),
+              ]),
+            );
+          }
           continue;
         }
         if (msg.type !== "result") continue;
@@ -1342,6 +1469,7 @@ async function becomePrimary(): Promise<void> {
       }\n`,
     );
   setInterval(pruneMessageLog, 60 * 60 * 1000).unref();
+  setInterval(tellWhatWaits, WAITING_TICK_MS).unref();
   // A promoted secondary loaded sent.jsonl at ITS boot; the primary it is
   // replacing kept appending since. Re-read (pruneMessageLog -> pruneSentLog)
   // before the socket opens, or its replayed sends read as hand replies.
@@ -1543,12 +1671,13 @@ function openToSend(f: string, chatId: string): OpenFile {
       folder: route.files,
       // The state directory is in assertSendable too, except for inbox/, where
       // files from every other chat land. The default account's directory as
-      // well, when this is not it.
+      // well, when this is not it, and any other linked account's.
       never: [
         STATE_DIR,
         join(homedir(), ".whatsapp-channel"),
         ...SENSITIVE_HOME_DIRS.map((d) => join(homedir(), d)),
       ],
+      neverBeside: basename(AUTH_DIR),
     };
   }
   const file = openForSending(f, rule);
@@ -4163,14 +4292,16 @@ function assertSameChat(
     throw new Error("that message id is from another chat");
 }
 
-/** The ids a send into this chat answers: what waits there now, or nothing
- *  when the sender was never shown it. A session that writes into another
- *  one's group has not answered what that one still has to. */
+/** The ids a send into this chat answers: what waits there now. In a tied
+ *  group only what its sender has seen (seenBy): nothing for a session it does
+ *  not belong to, and for its own not what came in while that one was away. */
 function answeredBy(chatId: string, caller: string): Set<string> {
-  if (groupRoutes.now().heldFrom(chatId, caller)) return new Set();
+  const view = groupRoutes.now();
+  if (view.heldFrom(chatId, caller)) return new Set();
+  const seen = view.routeOf(chatId) ? (seenBy.get(caller) ?? new Set()) : null;
   return new Set(
     getUnreplied()
-      .filter((m) => m.chat_id === chatId)
+      .filter((m) => m.chat_id === chatId && (!seen || seen.has(m.id)))
       .map((m) => m.id),
   );
 }
@@ -4606,6 +4737,9 @@ const handleToolCall = async (
           })
           .parse(args);
         assertAllowedChat(chat_id);
+        // Another session's group must not look attended by this one, nor its
+        // own "typing…" be taken down.
+        assertReadable(chat_id, caller);
         if (!sock) throw new Error("WhatsApp not connected");
         typing.set(chat_id, state);
         return {
@@ -4680,6 +4814,8 @@ const handleToolCall = async (
         const chatId = args.chat_id as string;
         const messageId = args.message_id as string;
         assertAllowedChat(chatId);
+        // Blue ticks for something this session was never shown would be false.
+        assertReadable(chatId, caller);
         if (!sock || sock instanceof CloudApiSocket)
           throw new Error("WhatsApp not connected");
         const stored = messageKeyStore.get(messageId);
@@ -4771,6 +4907,7 @@ const handleToolCall = async (
         // cancelled client-side rather than answered. The margin covers the
         // re-check tick and any client configured tighter than the default.
         const arrived = await waitForUnreplied(40_000, seen, caller);
+        noteFor(seenBy, caller, arrived.map((m) => m.id));
         const { held } = unrepliedFor(caller);
         // Not "new": the first call on a connection hands over the backlog.
         const text = arrived.length
@@ -4784,6 +4921,15 @@ const handleToolCall = async (
       case "unreplied": {
         const filterChat = args.chat_id as string | undefined;
         const { entries: unreplied, held } = unrepliedFor(caller, filterChat);
+        // The ones formatMessages renders.
+        noteFor(
+          seenBy,
+          caller,
+          [...unreplied]
+            .sort(byTs)
+            .slice(-MAX_CATCH_UP_LIMIT)
+            .map((m) => m.id),
+        );
         const text = unreplied.length
           ? `${unreplied.length} unreplied message(s):\n\n${formatMessages(unreplied)}`
           : "No unreplied messages.";
@@ -4893,12 +5039,14 @@ const handleToolCall = async (
           // exact follow-up call is the difference between a warning and a
           // dead end.
           const shown = entries.filter((e) => awaitingReply(e)).length;
+          noteFor(seenBy, caller, entries.map((e) => e.id));
+          const onlySeen = view.routeOf(chatId) !== null;
           const hidden = unreplied > shown ? unreplied - shown : 0;
           const header = `=== ${name} (chat_id=${chatId})${
             unreplied
               ? ` — ${unreplied} unreplied` +
                 (hidden
-                  ? ` (${hidden} of them NOT shown below - the window keeps the NEWEST waiting messages, so the hidden ones are the OLDEST. ${unreplied <= MAX_CATCH_UP_LIMIT ? `To see them all first, call catch_up again with chat="${chatId}" and limit=${unreplied}.` : `More are waiting than one call can show (ceiling ${MAX_CATCH_UP_LIMIT}); call catch_up with chat="${chatId}" and limit=${MAX_CATCH_UP_LIMIT} and expect ${unreplied - MAX_CATCH_UP_LIMIT} to remain unseen.`} Replying marks all ${unreplied} answered, shown or not)`
+                  ? ` (${hidden} of them NOT shown below - the window keeps the NEWEST waiting messages, so the hidden ones are the OLDEST. ${unreplied <= MAX_CATCH_UP_LIMIT ? `To see them all first, call catch_up again with chat="${chatId}" and limit=${unreplied}.` : `More are waiting than one call can show (ceiling ${MAX_CATCH_UP_LIMIT}); call catch_up with chat="${chatId}" and limit=${MAX_CATCH_UP_LIMIT} and expect ${unreplied - MAX_CATCH_UP_LIMIT} to remain unseen.`} ${onlySeen ? "Replying marks only what you were shown answered" : `Replying marks all ${unreplied} answered, shown or not`})`
                   : `, all shown below; replying marks these ${unreplied} answered (a message arriving before you reply is NOT included - reply snapshots the list as it stood when it started)`)
               : ""
           } ===`;
@@ -5709,7 +5857,6 @@ async function handlePollVote(
     ...(groupName && groupName !== chatJid ? { group_name: groupName } : {}),
   });
   if (backlog) return;
-  const attended = isAttended(chatJid);
   const notifyParams = {
     content: text,
     meta: {
@@ -5734,9 +5881,9 @@ async function handlePollVote(
         : {}),
     },
   };
-  handOut(notifyParams, { everyone: true, what: "poll vote" });
+  const handed = handOut(notifyParams, { everyone: true, what: "poll vote" });
   // A vote is a follow-up for the agent like any inbound message.
-  if (TYPING_LOOP_MS > 0 && attended) typing.start(chatJid);
+  if (TYPING_LOOP_MS > 0 && handed) typing.start(chatJid);
 }
 
 async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
@@ -6242,7 +6389,7 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
     backlog,
     key: msg.key,
   });
-  handOut(notifyParams, {
+  const handed = handOut(notifyParams, {
     everyone: true,
     what: "inbound",
     onHanded: () => {
@@ -6252,6 +6399,9 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
         });
     },
   });
+  // The group's session left while a voice note was transcribed: nobody is
+  // working on this.
+  if (!handed) typing.stop(remoteJid);
   // Handed to the agent: "typing…" stays up (started before media handling)
   // until it replies here (the reply tool stops it) or
   // WHATSAPP_TYPING_MAX_MINUTES runs out.

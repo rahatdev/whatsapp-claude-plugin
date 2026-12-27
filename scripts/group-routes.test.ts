@@ -26,6 +26,7 @@ import {
 const CLUB = "120363000000000001@g.us"; // tied to "owner"
 const OPEN = "120363000000000002@g.us"; // tied to nobody
 const AWAY = "120363000000000003@g.us"; // tied, but its owner is not running
+const VOICE = "120363000000000004@g.us"; // tied to "owner", no cron job
 const PAT = "15550002222@s.whatsapp.net";
 const EVERY_MINUTE =
   '## Cron Jobs\n- **Digest**: post the digest (cron: "* * * * *")\n';
@@ -36,6 +37,7 @@ const access = {
     [CLUB]: { requireMention: false, allowFrom: [], roster: true },
     [OPEN]: { requireMention: false, allowFrom: [] },
     [AWAY]: { requireMention: false, allowFrom: [] },
+    [VOICE]: { requireMention: false, allowFrom: [] },
   },
   ackReaction: "👀",
 };
@@ -62,6 +64,7 @@ describe("sessions sharing one connection", () => {
   const toOwner = (files: string | undefined = share) => ({
     [CLUB]: { session: "owner", name: "Studio", files },
     [AWAY]: { session: null, name: "Night Desk" },
+    [VOICE]: { session: "owner", name: "Studio" },
   });
 
   beforeAll(async () => {
@@ -136,7 +139,7 @@ describe("sessions sharing one connection", () => {
   test("a voice note goes to whoever the group belongs to when its words are ready", async () => {
     const id = nextId();
     await wa.arrives({
-      key: inGroup(CLUB, id),
+      key: inGroup(VOICE, id),
       message: {
         audioMessage: {
           mimetype: "audio/ogg; codecs=opus",
@@ -146,7 +149,10 @@ describe("sessions sharing one connection", () => {
       },
     });
     await pause(500);
-    wa.route({ [CLUB]: { session: "holder", name: "Desk" } });
+    wa.route({
+      ...toOwner(),
+      [VOICE]: { session: "holder", name: "Desk" },
+    });
     await until(() => !!holder.noteFor(id));
     await settle();
     expect(holder.noteFor(id).params.content).toContain("SLOW voice words");
@@ -417,6 +423,11 @@ describe("sessions sharing one connection", () => {
     });
     await until(() => !!owner.noteFor(id));
     await plain.say("reply", { chat_id: CLUB, text: "passing through" });
+    await plain.say("send_poll", {
+      chat_id: CLUB,
+      question: "Mine?",
+      options: ["A", "B"],
+    });
     expect(wa.logged().find((l) => l.id === id).replied).toBe(false);
     await owner.say("reply", { chat_id: CLUB, text: "on it" });
     expect(wa.logged().find((l) => l.id === id).replied).toBe(true);
@@ -444,6 +455,9 @@ describe("sessions sharing one connection", () => {
       ).toContain("another chat");
       expect(
         await owner.say("react", { chat_id, message_id, emoji: "👍" }),
+      ).toContain("another chat");
+      expect(
+        await owner.say("edit_message", { chat_id, message_id, text }),
       ).toContain("another chat");
       expect(wa.sent().some((s) => s.content.text === text)).toBe(false);
     }
@@ -626,6 +640,123 @@ describe("sessions sharing one connection", () => {
   }, 60000);
 });
 
+describe("signals and waiting messages of a tied group", () => {
+  const wa = new SharedConnection(access);
+  // The kept-up "typing…" and the blue ticks, which the others run without.
+  const env = {
+    WHATSAPP_TYPING_MAX_MINUTES: "5",
+    WHATSAPP_READ_RECEIPTS: "1",
+  };
+  let holder: Session;
+  let owner: Session;
+  const tie = (session: string | null) =>
+    wa.route({ [CLUB]: { session, name: "Studio" } });
+  const inClub = () =>
+    wa
+      .sent()
+      .filter((s) => s.jid === CLUB)
+      .map((s) => s.content);
+  const notices = (s: Session) =>
+    s
+      .notes()
+      .filter((n) => String(n.params.meta.message_id).startsWith("waiting-"));
+
+  beforeAll(async () => {
+    tie("owner");
+    holder = await wa.join("holder", env);
+    owner = await wa.join("owner", env);
+  }, 60000);
+  afterAll(() => wa.end(), 30000);
+
+  test("blue ticks and typing follow its session, and no other can fake them", async () => {
+    const id = nextId();
+    await wa.arrives({
+      key: inGroup(CLUB, id),
+      message: { conversation: "one" },
+    });
+    await until(() => inClub().some((c) => c.read === id));
+    expect(inClub().filter((c) => c.presence).at(-1).presence).toBe(
+      "composing",
+    );
+    const before = inClub().length;
+    for (const [tool, args] of [
+      ["set_presence", { chat_id: CLUB, state: "paused" }],
+      ["mark_read", { chat_id: CLUB, message_id: id }],
+    ] as const)
+      expect(await holder.say(tool, args)).toContain("belongs to Studio");
+    await holder.say("reply", { chat_id: CLUB, text: "passing" });
+    expect(inClub().slice(before)).toEqual([{ text: "passing" }]);
+    await owner.say("reply", { chat_id: CLUB, text: "done" });
+    expect(inClub().at(-1)).toEqual({ presence: "paused" });
+  }, 20000);
+
+  test("typing stops when its session leaves while a voice note is transcribed", async () => {
+    const id = nextId();
+    await wa.arrives({
+      key: inGroup(CLUB, id),
+      message: {
+        audioMessage: { mimetype: "audio/ogg", ptt: true, url: "SLOW words" },
+      },
+    });
+    await pause(500);
+    tie(null);
+    await until(() => wa.logged().some((l) => l.id === id));
+    await settle();
+    expect(owner.noteFor(id)).toBeUndefined();
+    expect(inClub().at(-1)).toEqual({ presence: "paused" });
+  }, 20000);
+
+  test("what nobody was handed is announced once, by number, and not answered unseen", async () => {
+    // Left waiting by the test before; now the group has its session again.
+    tie("owner");
+    await until(() => notices(owner).length === 1, 12000);
+    const text = notices(owner)[0].params.content;
+    expect(text).toContain("1 message(s)");
+    expect(text).not.toContain("SLOW");
+
+    const next = nextId();
+    await wa.arrives({
+      key: inGroup(CLUB, next),
+      message: { conversation: "next one" },
+    });
+    await until(() => !!owner.noteFor(next));
+    const answer = await owner.say("reply", { chat_id: CLUB, text: "sure" });
+    const waiting = () => wa.logged().filter((l) => !l.replied);
+    expect(waiting().map((l) => l.text)).toEqual(["[Voice message] SLOW words"]);
+    expect(answer).toContain("1 unreplied");
+
+    expect(await owner.say("catch_up", { chat: CLUB })).toContain("SLOW words");
+    await owner.say("reply", { chat_id: CLUB, text: "that too" });
+    expect(waiting()).toEqual([]);
+    await pause(5500);
+    expect(notices(owner).length).toBe(1);
+    expect(notices(holder)).toEqual([]);
+  }, 40000);
+
+  test("a session that names a bad routes file silences nobody", async () => {
+    for (const routes of [join(wa.root, "nowhere.json"), wa.root]) {
+      const stray = await OlderSession.join(wa.dir, { routes });
+      const open = nextId();
+      const tied = nextId();
+      for (const [group, id] of [
+        [OPEN, open],
+        [CLUB, tied],
+      ])
+        await wa.arrives({
+          key: inGroup(group, id),
+          message: { conversation: "hi" },
+        });
+      await until(() =>
+        [holder, owner, stray].every((s) => s.noteFor(open)),
+      );
+      await until(() => !!owner.noteFor(tied));
+      await settle();
+      expect(!!holder.noteFor(tied) || !!stray.noteFor(tied)).toBe(false);
+      stray.leave();
+    }
+  }, 30000);
+});
+
 describe("a connection held by a session without the variables", () => {
   const wa = new SharedConnection(access);
   let plain: Session;
@@ -735,6 +866,13 @@ describe("a connection held by an older version", () => {
       expect(
         await other.say("reply", { chat_id: CLUB, text: "x", files: ["/a"] }),
       ).toContain("older version");
+      expect(await other.say("group_roster", { chat_id: CLUB })).toContain(
+        "older version",
+      );
+      for (const chat_id of [CLUB, PAT])
+        expect(
+          await other.say("reply", { chat_id, text: "x", reply_to: "TIED" }),
+        ).toContain("reply_to cannot be checked");
       expect(await other.say("reply", { chat_id: CLUB, text: "x" })).toBe(
         "relayed:reply",
       );

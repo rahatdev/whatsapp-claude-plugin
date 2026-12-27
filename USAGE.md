@@ -251,7 +251,7 @@ Outbound, `reply`'s `files` picks the message type from the extension: images se
 
 A file over 16 MB, WhatsApp's limit for photos, video and audio, goes as a **document** on linked device, up to 100 MB and in its original quality.
 Nothing has to be asked for: a 40 MB `.mp4` given to `reply` arrives as a file named after it, with its own type.
-The call lasts as long as the upload does.
+The call lasts as long as the upload does, which can be longer than some MCP clients wait for an answer; the file still goes out, so look at the chat before sending it again.
 Cloud API keeps its 16 MB limit for every file.
 
 ### Restricting which files can be attached

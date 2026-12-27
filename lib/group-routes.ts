@@ -23,6 +23,10 @@
 //    So every GROUP is held back (logged, counted, named as held) and every
 //    other chat works as always. Guessing "none are tied" would hand a tied
 //    group to all of them exactly once per restart.
+//  - Several files can be known, each named by some session. One that never was
+//    readable says nothing while another is good, or a single session with a
+//    wrong path would silence every group for all of them. One that is gone
+//    counts only while no other good one is there: its writer moved it.
 //  - Inside a good file, a real group id with a value that makes no sense
 //    belongs to nobody. Dropping the entry would untie the group, which is
 //    the one thing a mistake must not do.
@@ -121,8 +125,12 @@ export function parseRoutes(raw: string): {
 /** The routes at one instant. Every delivery and every tool call takes a new
  *  one (GroupRoutes.now), so a change holds from the next message on. */
 export class RouteView {
-  /** One table per known file; null = that file has never been readable. */
-  constructor(private readonly tables: readonly (RouteTable | null)[]) {}
+  /** The tables in force. `unreadable` = a file is named and no good one has
+   *  ever been read, so which groups are tied is not known. */
+  constructor(
+    private readonly tables: readonly RouteTable[],
+    readonly unreadable = false,
+  ) {}
 
   /** The group's route, null when it belongs to nobody in particular, or
    *  "unknown" when that cannot be told. Any chat that is not a group is null:
@@ -131,10 +139,10 @@ export class RouteView {
     if (!chatId.endsWith("@g.us")) return null;
     const found: GroupRoute[] = [];
     for (const table of this.tables) {
-      const route = table?.get(chatId);
+      const route = table.get(chatId);
       if (route) found.push(route);
     }
-    if (found.length === 0) return this.tables.includes(null) ? "unknown" : null;
+    if (found.length === 0) return this.unreadable ? "unknown" : null;
     // More than one file is not the normal case (sessions of two supervisors
     // on one connection). Where they disagree, nobody gets the group and no
     // file leaves for it, because neither can be right for both.
@@ -158,20 +166,15 @@ export class RouteView {
 
   /** Every tied group. */
   tied(): string[] {
-    return [...new Set(this.tables.flatMap((t) => (t ? [...t.keys()] : [])))];
+    return [...new Set(this.tables.flatMap((t) => [...t.keys()]))];
   }
 
   /** Whether any group at all is, or might be, kept from this session. */
   holdsAnyFrom(session: string): boolean {
     return (
-      this.tables.includes(null) ||
+      this.unreadable ||
       this.tied().some((id) => this.heldFrom(id, session) !== null)
     );
-  }
-
-  /** Whether a named file has never been readable. */
-  get unreadable(): boolean {
-    return this.tables.includes(null);
   }
 }
 
@@ -181,12 +184,18 @@ export type RoutesIo = {
   read(path: string): string;
 };
 
+const FILE_MAX = 1024 * 1024;
+
 const disk: RoutesIo = {
   // Time and size, plus the inode: a file replaced by rename within the
   // clock's resolution, by one of the same length (one session id for
   // another), is still a different file.
   stamp(path) {
     const s = statSync(path);
+    // Checked before it is opened: reading a named pipe waits for a writer, and
+    // a device never ends. Either would stop the whole server.
+    if (!s.isFile()) throw new Error("it is not a regular file");
+    if (s.size > FILE_MAX) throw new Error("it is larger than 1 MB");
     return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(":");
   },
   read: (path) => readFileSync(path, "utf8"),
@@ -195,13 +204,11 @@ const disk: RoutesIo = {
 type KnownFile = {
   stamp: string;
   table: RouteTable | null;
+  /** Not there at the last look. */
+  gone: boolean;
   /** What was last said about it, so each thing is said once. */
   said: string;
 };
-
-// In bytes. The path travels in the hello, and a primary drops a connection
-// whose first message is over 4096.
-const PATH_MAX = 3000;
 
 /** The routes files this process knows of: its own (the environment), and
  *  those a session sharing its connection named. Kept in memory and re-read
@@ -219,11 +226,24 @@ export class GroupRoutes {
   add(path: unknown): boolean {
     if (typeof path !== "string") return false;
     const clean = path.trim();
-    if (!clean || Buffer.byteLength(clean) > PATH_MAX || !isAbsolute(clean)) return false;
+    if (!clean || !isAbsolute(clean)) return false;
     const file = resolve(clean);
     if (this.files.has(file)) return false;
-    this.files.set(file, { stamp: "", table: null, said: "" });
+    this.files.set(file, { stamp: "", table: null, gone: false, said: "" });
     return true;
+  }
+
+  /** Forgets every path that is not in `keep` and never was readable. One that
+   *  was stays: its groups are still tied while the sessions that named it are
+   *  away, which is when it matters most. */
+  forgetUnread(keep: ReadonlySet<string>): boolean {
+    let forgot = false;
+    for (const [path, known] of this.files) {
+      if (keep.has(path)) continue;
+      this.refresh(path, known);
+      if (known.table === null) forgot = this.files.delete(path) || forgot;
+    }
+    return forgot;
   }
 
   paths(): string[] {
@@ -237,16 +257,21 @@ export class GroupRoutes {
   }
 
   now(): RouteView {
+    for (const [path, known] of this.files) this.refresh(path, known);
+    const good = [...this.files.values()].filter((f) => f.table !== null);
+    const there = good.filter((f) => !f.gone);
     return new RouteView(
-      [...this.files].map(([path, known]) => this.refresh(path, known)),
+      (there.length > 0 ? there : good).map((f) => f.table!),
+      this.active && good.length === 0,
     );
   }
 
-  private refresh(path: string, known: KnownFile): RouteTable | null {
+  private refresh(path: string, known: KnownFile): void {
     let why: string;
     try {
       const stamp = this.io.stamp(path);
-      if (stamp === known.stamp) return known.table;
+      known.gone = false;
+      if (stamp === known.stamp) return;
       const raw = this.io.read(path);
       // From here on this version of the file has been judged, good or bad.
       // The stamp was taken before the read, so a write in between is seen as
@@ -255,9 +280,10 @@ export class GroupRoutes {
       const { routes, problems } = parseRoutes(raw);
       known.table = routes;
       this.say(known, problems.join("; "));
-      return known.table;
+      return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
+      known.gone = code === "ENOENT";
       if (code) known.stamp = ""; // not read at all: look again every time
       why =
         code === "ENOENT"
@@ -271,10 +297,9 @@ export class GroupRoutes {
       `${why}; ${
         known.table
           ? "the last good routes stay in force"
-          : "no good one has been read yet, so every group is held back until it can be"
+          : "it has never been read; while no other is good, every group is held back"
       }`,
     );
-    return known.table;
   }
 
   private say(known: KnownFile, what: string): void {

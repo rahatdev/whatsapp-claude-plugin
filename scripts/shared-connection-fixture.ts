@@ -152,7 +152,11 @@ export class OlderSession {
   private next = 0;
   private constructor(private readonly socket: Socket) {}
 
-  static async join(dir: string): Promise<OlderSession> {
+  /** `hello` adds to what it says, for a session that names something odd. */
+  static async join(
+    dir: string,
+    hello: Record<string, unknown> = {},
+  ): Promise<OlderSession> {
     const socket = connect(ipcSocketPath(resolve(dir)));
     socket.setEncoding("utf8");
     const session = new OlderSession(socket);
@@ -165,7 +169,7 @@ export class OlderSession {
       }
     });
     const token = readFileSync(join(dir, ".ipc-token"), "utf8").trim();
-    socket.write(encode({ type: "hello", token }));
+    socket.write(encode({ type: "hello", token, ...hello }));
     await until(() => session.results.has(IPC_HELLO_ID));
     return session;
   }

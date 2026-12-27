@@ -87,6 +87,19 @@ describe("a file for a group with its own folder", () => {
     expect(() => sent(join(root, "p.txt"), wide)).toThrow("never sent");
   });
 
+  test("another account's inbox is shut too, wherever it is", () => {
+    const { root, share, sent } = disk();
+    const other = join(root, "other-account");
+    mkdirSync(join(other, ".auth"), { recursive: true });
+    mkdirSync(join(other, "inbox"));
+    writeFileSync(join(other, "inbox", "p.txt"), "PHOTO");
+    const wide = { folder: root, never: [], neverBeside: ".auth" };
+    expect(() => sent(join(other, "inbox", "p.txt"), wide)).toThrow(
+      "never sent",
+    );
+    expect(sent(join(share, "ok.txt"), wide)).toBe("fine");
+  });
+
   // Only a disk that ignores case has two spellings of one folder.
   const root = mkdtempSync(join(tmpdir(), "wa-Case-"));
   const ignoresCase = existsSync(root.toUpperCase());

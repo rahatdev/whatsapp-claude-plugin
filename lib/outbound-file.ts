@@ -16,6 +16,7 @@ import {
   closeSync,
   constants,
   createReadStream,
+  existsSync,
   fstatSync,
   lstatSync,
   openSync,
@@ -24,7 +25,7 @@ import {
   statSync,
   type BigIntStats,
 } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import type { Readable } from "node:stream";
 
 export type FolderRule = {
@@ -32,6 +33,9 @@ export type FolderRule = {
   folder: string;
   /** Folders it may not be in, even when they are inside that one. */
   never: string[];
+  /** Nor anywhere under a folder that holds an entry of this name: another
+   *  account's state directory, wherever it is kept. */
+  neverBeside?: string;
 };
 
 export type OpenFile = { fd: number; size: number };
@@ -80,6 +84,14 @@ function assertInFolder(path: string, fd: number, rule: FolderRule): void {
         `refusing to send ${path}: files in ${dir} are never sent to this group`,
       );
   }
+  if (rule.neverBeside)
+    for (let dir = dirname(real); ; dir = dirname(dir)) {
+      if (existsSync(join(dir, rule.neverBeside)))
+        throw new Error(
+          `refusing to send ${path}: files in ${dir} are never sent to this group`,
+        );
+      if (dirname(dir) === dir) break;
+    }
   // A second name for a file that lives elsewhere looks exactly like a file of
   // this folder. A copy is what the user can make instead, and means to.
   if (opened.nlink > 1n)

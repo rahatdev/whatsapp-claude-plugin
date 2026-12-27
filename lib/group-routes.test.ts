@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   renameSync,
@@ -120,7 +121,10 @@ describe("parseRoutes", () => {
 
 describe("RouteView", () => {
   const view = (...files: (string | null)[]) =>
-    new RouteView(files.map((f) => (f === null ? null : parseRoutes(f).routes)));
+    new RouteView(
+      files.flatMap((f) => (f === null ? [] : [parseRoutes(f).routes])),
+      files.includes(null),
+    );
 
   test("a tied group is its session's and nobody else's", () => {
     const v = view(file({ [G1]: route("s1") }));
@@ -260,6 +264,47 @@ describe("GroupRoutes", () => {
     replace(file({ [G1]: route("s1") }));
     expect(routes.now().heldFrom(G1, "s1")).toBeNull();
     expect(routes.now().heldFrom(G2, "s1")).toBeNull();
+  });
+
+  test("a second file that was never readable silences nothing while one is good", () => {
+    const { path, routes } = setup(file({ [G1]: route("s1") }));
+    routes.add(path + ".missing");
+    expect(routes.now().unreadable).toBe(false);
+    expect(routes.now().heldFrom(G1, "s1")).toBeNull();
+    expect(routes.now().heldFrom(G2, "s2")).toBeNull();
+  });
+
+  test("a file that moved: the one that is there counts, not the memory of the old one", () => {
+    const { path, routes } = setup(file({ [G1]: route("s1") }));
+    routes.now();
+    const moved = path + ".moved";
+    renameSync(path, moved);
+    expect(routes.now().heldFrom(G1, "s2")).not.toBeNull();
+    writeFileSync(moved, file({ [G1]: route("s2") }));
+    routes.add(moved);
+    expect(routes.now().heldFrom(G1, "s2")).toBeNull();
+  });
+
+  test("only a path that never was readable is forgotten with who named it", () => {
+    const { path, routes } = setup(file({ [G1]: route("s1") }));
+    routes.add(path + ".missing");
+    expect(routes.forgetUnread(new Set([path + ".missing"]))).toBe(false);
+    expect(routes.forgetUnread(new Set())).toBe(true);
+    expect(routes.paths()).toEqual([path]);
+  });
+
+  test("a pipe, a folder or a huge file is not read", () => {
+    const { path, said } = setup();
+    const pipe = path + ".pipe";
+    if (process.platform !== "win32") spawnSync("mkfifo", [pipe]);
+    writeFileSync(path, " ".repeat(1024 * 1024 + 1));
+    for (const bad of [pipe, tmpdir(), path]) {
+      const routes = new GroupRoutes((line) => said.push(line));
+      routes.add(bad);
+      expect(routes.now().unreadable).toBe(true);
+    }
+    expect(said.join()).toContain("not a regular file");
+    expect(said.join()).toContain("larger than 1 MB");
   });
 
   test("a file that did not change is not read again", () => {
