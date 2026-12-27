@@ -368,6 +368,9 @@ describe("sessions sharing one connection", () => {
     for (const session of everyone())
       expect(await session.say("catch_up")).not.toContain("older than");
     wa.route({ ...toOwner(), [AWAY]: { session: "owner", name: "Studio" } });
+    // Read first: a reply answers only what its session has seen, and a group
+    // with something waiting is listed instead of counted as aged out.
+    await owner.say("catch_up", { chat: AWAY, limit: 100 });
     await owner.say("reply", { chat_id: AWAY, text: "here now" });
     expect(await owner.say("catch_up")).toContain("older than");
     expect(await holder.say("catch_up")).not.toContain("older than");
