@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { aesEncryptGCM, hmacSign, proto } from "@whiskeysockets/baileys";
+import { agedOutKey } from "../lib/message-view";
 import { optionHash } from "../lib/polls";
 import { ownStartTime, startFakePrimary } from "./ipc-test-helpers";
 import { OWN_PHONE, pause, until } from "./self-chat-fixture";
@@ -351,6 +352,61 @@ describe("sessions sharing one connection", () => {
       expect(text).not.toContain("recut");
     }
     expect(await owner.say("catch_up")).toContain("recut the ending");
+  }, 20000);
+
+  // Hashed ids of chats whose waiting messages aged out: a number, but one that
+  // would send the others looking for what is not theirs.
+  test("what aged out in a tied group is said to its session alone", async () => {
+    const file = join(wa.dir, ".aged-out-chats.json");
+    writeFileSync(file, JSON.stringify({ [agedOutKey(AWAY)]: Date.now() }));
+    for (const session of everyone())
+      expect(await session.say("catch_up")).not.toContain("older than");
+    wa.route({ ...toOwner(), [AWAY]: { session: "owner", name: "Studio" } });
+    await owner.say("reply", { chat_id: AWAY, text: "here now" });
+    expect(await owner.say("catch_up")).toContain("older than");
+    expect(await holder.say("catch_up")).not.toContain("older than");
+    writeFileSync(file, "{}");
+    wa.route(toOwner());
+  }, 20000);
+
+  test("nobody in a group answers a permission request", async () => {
+    // Even with the group itself put down as the owner by hand.
+    const path = join(wa.dir, "access.json");
+    const before = readFileSync(path, "utf8");
+    const edited = JSON.parse(before);
+    edited.allowFrom.push(CLUB);
+    edited.owner = CLUB;
+    writeFileSync(path, JSON.stringify(edited));
+    holder.send({
+      jsonrpc: "2.0",
+      method: "notifications/claude/channel/permission_request",
+      params: {
+        request_id: "abcde",
+        tool_name: "Bash",
+        description: "run it",
+        input_preview: "ls",
+      },
+    });
+    const card = () =>
+      wa.sent().find((s) => s.content.text?.includes("[abcde]"));
+    await until(() => !!card());
+    const yes = nextId();
+    await wa.arrives({
+      key: inGroup(CLUB, yes),
+      message: { conversation: "yes abcde" },
+    });
+    await holder.control("/reaction", [
+      {
+        key: { remoteJid: CLUB, fromMe: true, id: card().id },
+        reaction: { text: "👍", key: { remoteJid: CLUB, id: nextId() } },
+      },
+    ]);
+    // It is an ordinary message, for the group's session.
+    await onlyOwnerGets(yes);
+    expect(
+      holder.notifications.filter((n) => n.method.endsWith("/permission")),
+    ).toEqual([]);
+    writeFileSync(path, before);
   }, 20000);
 
   test("another session's reply does not answer what waits there", async () => {
