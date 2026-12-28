@@ -963,6 +963,8 @@ const seenBy = new Map<string, Set<string>>();
 // For tellWhatWaits: what a tied group's session was told is waiting, and what
 // came in while a group was held back and nobody was there to be handed it.
 const toldAbout = new Map<string, Set<string>>();
+// The same of a chat that was everybody's when it was told.
+const toldToAll = new Set<string>();
 // Kept until the message is seen or answered, also when it was told of: a
 // notice is a number, and a reply after it must not answer what it did not
 // show. On disk too, or a new holder of the connection would take them as seen.
@@ -1046,8 +1048,15 @@ function handOut(
   {
     everyone,
     what,
+    only,
     onHanded,
-  }: { everyone: boolean; what: string; onHanded?: () => void },
+  }: {
+    everyone: boolean;
+    what: string;
+    /** Of the sessions that may have it, these alone. */
+    only?: readonly string[];
+    onHanded?: () => void;
+  },
 ): boolean {
   const view = chatsNow();
   const chat = params.meta.chat_id;
@@ -1061,6 +1070,7 @@ function handOut(
   // the secondaries decide that for themselves.
   const mine =
     view.isFor(message, SESSION_KEY) &&
+    (only?.includes(SESSION_KEY) ?? true) &&
     !withholdFromSession(params, SELF_CHAT_HANDLER, SESSION_NAME);
   if (mine)
     mcp
@@ -1075,7 +1085,7 @@ function handOut(
   const frame = encode({ type: "notify", method: CHANNEL_METHOD, params });
   let handed = false;
   for (const [s, session] of secondarySockets) {
-    if (s.destroyed) continue;
+    if (s.destroyed || only?.includes(session) === false) continue;
     if (!view.isFor(message, session)) {
       // A version that does not say its name still sorts the owner's own chat
       // out for itself. Kept from it, the session they talk to would fall
@@ -1149,7 +1159,12 @@ function tellWhatWaits(): void {
 
   const waiting = getUnreplied();
   const live = new Set(waiting.map((m) => m.id));
-  for (const ids of [handedToNobody, ...seenBy.values(), ...toldAbout.values()])
+  for (const ids of [
+    handedToNobody,
+    toldToAll,
+    ...seenBy.values(),
+    ...toldAbout.values(),
+  ])
     for (const id of ids) if (!live.has(id)) ids.delete(id);
 
   const unseen = new Map<string, { to: string[]; ids: string[] }>();
@@ -1172,8 +1187,15 @@ function tellWhatWaits(): void {
         continue;
       }
       // Nobody it belongs to is here: it waits until one is.
-      if (theirs.every((s) => toldAbout.get(s)?.has(m.id))) continue;
-      const free = unseen.get(m.chat_id) ?? { to: theirs, ids: [] };
+      // A default session is told in each of its lives. A chat that is
+      // everybody's is news once: not again for whoever joins later.
+      const to = view.oneOwner
+        ? theirs.filter((s) => !toldAbout.get(s)?.has(m.id))
+        : toldToAll.has(m.id)
+          ? []
+          : theirs;
+      if (to.length === 0) continue;
+      const free = unseen.get(m.chat_id) ?? { to, ids: [] };
       free.ids.push(m.id);
       unseen.set(m.chat_id, free);
       continue;
@@ -1208,8 +1230,11 @@ function tellWhatWaits(): void {
       {
         everyone: true,
         what: "waiting notice",
+        only: to,
         onHanded: () => {
           for (const session of to) noteFor(toldAbout, session, ids);
+          if (!view.oneOwner && view.givenTo(chat) === null)
+            for (const id of ids) toldToAll.add(id);
           // Without a routes file nothing is noted; told is all it can be.
           if (!groupRoutes.active)
             for (const id of ids) handedToNobody.delete(id);
