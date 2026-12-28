@@ -127,14 +127,19 @@ export function sameCall(preview: string, input: unknown): boolean {
 /** The call a request is about: the one that fits and has no result yet, else
  *  the one answered as the request came in (a hook is that quick). "unclear"
  *  when more than one fits, because taking the wrong one would call an open
- *  question answered. */
+ *  question answered. `spent` holds the calls that are known to be something
+ *  else's: another question's, or run before. */
 export function findCall(
   text: string,
   request: { tool: string; preview: string; at: number },
+  spent: ReadonlySet<string> = new Set(),
 ): { id: string; outcome?: Outcome } | "unclear" | null {
   const { calls, results } = readTranscript(text);
   const fits = calls.filter(
-    (c) => c.name === request.tool && sameCall(request.preview, c.input),
+    (c) =>
+      c.name === request.tool &&
+      !spent.has(c.id) &&
+      sameCall(request.preview, c.input),
   );
   const open = fits.filter((c) => !results.has(c.id));
   if (open.length > 1) return "unclear";

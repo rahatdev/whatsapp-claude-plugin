@@ -853,8 +853,17 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
         continue;
       }
       if (msg.type === "took") {
-        const entry = desk.from(socket, String(msg.id));
-        if (entry?.answer) answerArrived(entry, entry.answer);
+        if (
+          typeof msg.session === "string" &&
+          (msg.behavior === "allow" || msg.behavior === "deny")
+        )
+          answerTaken(
+            socket,
+            String(msg.id),
+            msg.session,
+            msg.behavior,
+            msg.sure === true,
+          );
         continue;
       }
       // A secondary is never expected to send `notify` (that's primary ->
@@ -1390,7 +1399,8 @@ function connectToPrimary(
         if (msg.type === "verdict") {
           if (msg.behavior === "allow" || msg.behavior === "deny") {
             passVerdict(String(msg.id), msg.behavior);
-            s.write(encode({ type: "took", id: msg.id }));
+            const took = tookFrame(String(msg.id));
+            if (took) s.write(encode(took));
           }
           continue;
         }
@@ -3980,17 +3990,34 @@ function closeLeftCards(): void {
   const left = [...leftCards.values()];
   leftCards.clear();
   for (const { q, answer, ...card } of left) {
-    const entry = desk.add(null, "", { ...q, description: "", preview: "" }, [
-      card,
-    ]);
+    // Its question was asked again without it (the owner's chat was not known
+    // yet, say): one more card of that one.
+    const live = desk
+      .byId(q.id)
+      .find((e) => e.q.session === q.session && e.q.tool === q.tool);
+    if (live) {
+      live.cards.push(card);
+      if (answer) answerQuestion(live, answer, card.chat);
+      continue;
+    }
     questionOver(
-      entry,
+      goneEntry(q, [card]),
       answer
         ? "⚪ *Over*: that session closed before your answer reached it"
         : "⚪ *Over*: that session closed or restarted",
     );
   }
 }
+
+/** A question that only its cards are left of. */
+const goneEntry = (q: LeftCard["q"], cards: Open<Origin>["cards"]) => ({
+  q: { ...q, description: "", preview: "" },
+  origin: null,
+  name: "",
+  cards,
+  remindedAt: 0,
+  sending: false,
+});
 
 /** Who a call would write to: the name the owner knows and the number, or the
  *  group. The number is always there, since a name can be the contact's own. */
@@ -4110,7 +4137,7 @@ function remindOwner(chatId: string): void {
     entry.remindedAt = Date.now();
     void sendCard(
       entry,
-      `⏳ *${cardLine(entry.q.session, 60)}* asked this${last === undefined ? "" : ` at ${at(entry.cards[0]!.at)}`} and I have seen no answer. Until there is one it cannot read what you write.`,
+      `⏳ *${cardLine(entry.q.session, 60)}* asked this${last === undefined ? "" : ` at ${at(entry.cards[0]!.at)}`} and I have seen no answer. While it waits it cannot read what you write.`,
     );
   }
 }
@@ -4140,47 +4167,47 @@ function tellHeld(origin: Origin, session: string, question: string): void {
 const waitingUpdates: (() => Promise<void>)[] = [];
 const UPDATE_TRIES = 3;
 
-/** Sends one card's new text, as an edit or as a message of its own. */
+/** Puts new text on a card. One too old to edit gets a message below it, when
+ *  that is `news`. Decided when it is sent, which may be long after. */
 async function updateCard(
-  card: Card,
+  card: Card & { at: number },
   text: string,
-  edit: boolean,
+  news: boolean,
   tries = UPDATE_TRIES,
 ): Promise<void> {
   if (!sock || !linkOpen) {
-    waitingUpdates.push(() => updateCard(card, text, edit, tries));
+    waitingUpdates.push(() => updateCard(card, text, news, tries));
     return;
   }
   // Nothing more goes to a chat that is no longer the owner's.
   const target = permissionTarget(loadAccess());
   if (!target || !isAllowedJid(card.chat, [target])) return;
+  const edit =
+    PROVIDER !== "cloud-api" && Date.now() - card.at < EDIT_WINDOW_MS;
+  if (!edit && !news) return;
   const key = { remoteJid: card.chat, fromMe: true, id: card.id };
   try {
     await sendTracked(card.chat, edit ? { text, edit: key } : { text });
   } catch (e) {
     logDiag(`${LOG_PREFIX}: a permission card was not updated: ${e}\n`);
     if (tries > 1)
-      waitingUpdates.push(() => updateCard(card, text, edit, tries - 1));
+      waitingUpdates.push(() => updateCard(card, text, news, tries - 1));
   }
 }
 
-/** Rewrites cards so their buttons are gone. When every one is too old to
- *  edit, a message says it instead. */
+/** Rewrites a question's cards so their buttons are gone. */
 async function redraw(
   cards: readonly (Card & { at: number })[],
   entry: Open<Origin>,
   how: string,
-  // Whether it is worth that message. Not for the owner's own answer: they
-  // know what they did.
+  // Whether it is worth a message where no card can be edited. Not for the
+  // owner's own answer: they know what they did.
   news = true,
 ): Promise<void> {
   const text = closedText(entry.q, how, entry.to);
-  const editable = cards.filter(
-    (card) => PROVIDER !== "cloud-api" && Date.now() - card.at < EDIT_WINDOW_MS,
-  );
-  for (const card of editable) await updateCard(card, text, true);
-  if (editable.length === 0 && news && cards.length > 0)
-    await updateCard(cards.at(-1)!, text, false);
+  const newest = cards.at(-1);
+  for (const card of cards)
+    await updateCard(card, text, news && card === newest);
 }
 
 function questionOver(entry: Open<Origin>, how: string, news = true): void {
@@ -4243,40 +4270,71 @@ function answerQuestion(
   behavior: "allow" | "deny",
   chatId: string,
 ): boolean {
-  if (entry.answer) return true; // the first answer counts
+  // The first answer counts.
+  if (entry.answer || !desk.isOpen(entry)) return true;
   const { origin } = entry;
   if (origin === null) {
     passVerdict(entry.q.id, behavior);
-    answerArrived(entry, behavior);
+    const took = given.get(entry.q.id);
+    if (took) answerArrived(entry, took.behavior, took.sure);
     return true;
   }
-  const lost = () => {
-    entry.answer = undefined;
+  if (origin.destroyed) {
     say(
       chatId,
       `*${cardLine(entry.q.session, 60)}* is out of reach for a moment, so nothing was passed on. Answer again in half a minute, or on the Mac.`,
     );
-  };
-  if (origin.destroyed) {
-    lost();
     return false;
   }
   entry.answer = behavior;
   origin.write(encode({ type: "verdict", id: entry.q.id, behavior }));
   setTimeout(() => {
-    if (desk.isOpen(entry) && entry.answer) lost();
+    if (!desk.isOpen(entry) || !entry.answer) return;
+    entry.answer = undefined;
+    say(
+      chatId,
+      `*${cardLine(entry.q.session, 60)}* has not confirmed your answer. The card changes if it still does; otherwise answer again in half a minute, or on the Mac.`,
+    );
   }, TOOK_MS).unref();
   return true;
 }
 
-function answerArrived(entry: Open<Origin>, behavior: "allow" | "deny"): void {
-  questionOver(
-    entry,
+function answerArrived(
+  entry: Open<Origin>,
+  behavior: "allow" | "deny",
+  sure: boolean,
+): void {
+  const what =
     behavior === "allow"
       ? "✅ *Allowed* from this chat"
-      : "❌ *Denied* from this chat",
+      : "❌ *Denied* from this chat";
+  questionOver(
+    entry,
+    sure ? what : `${what}, unless it was answered on the Mac first`,
     false,
   );
+}
+
+/** A session says which answer it gave its Claude Code. True whenever it
+ *  comes, on whichever connection: after the wait above, or after the line
+ *  dropped between the answer and this. */
+function answerTaken(
+  origin: Origin,
+  id: string,
+  session: string,
+  behavior: "allow" | "deny",
+  sure: boolean,
+): void {
+  const entry =
+    desk.from(origin, id) ??
+    desk.byId(id).find((e) => e.origin?.destroyed && e.q.session === session);
+  if (entry) return answerArrived(entry, behavior, sure);
+  const left = [...leftCards.values()].filter(
+    (c) => c.q.id === id && c.q.session === session,
+  );
+  if (left.length === 0) return;
+  for (const c of left) leftCards.delete(c.id);
+  answerArrived(goneEntry(left[0]!.q, left), behavior, sure);
 }
 
 function say(chatId: string, text: string): void {
@@ -4311,6 +4369,27 @@ const asked = new Map<string, Asked>();
 // and Claude Code drops ours without a word.
 const VERDICT_WATCH_MS = 60 * 60_000;
 const verdicts = new Map<string, { q: Asked; allow: boolean; at: number }>();
+// The answer Claude Code was given for each question, the last hundred.
+const given = new Map<
+  string,
+  { session: string; behavior: "allow" | "deny"; sure: boolean; at: number }
+>();
+// Calls that are known to belong to a question, or to have run. The next
+// question that looks the same is about another one.
+const spentCalls = new Set<string>();
+function spend(callId: unknown): void {
+  if (typeof callId !== "string" || !callId) return;
+  spentCalls.add(callId);
+  if (spentCalls.size > 500)
+    spentCalls.delete(spentCalls.values().next().value!);
+}
+
+function tookFrame(id: string): IpcMessage | null {
+  const took = given.get(id);
+  if (!took) return null;
+  const { session, behavior, sure } = took;
+  return { type: "took", id, session, behavior, sure };
+}
 
 function passOn(q: Asked): void {
   q.passedOn = true;
@@ -4339,6 +4418,12 @@ function passOnAll(): void {
     passOn(q);
     if (q.outcome) settle(q, q.outcome);
   }
+  // Answers whose confirmation may have been lost with the old connection.
+  for (const [id, { session, behavior, sure, at }] of given) {
+    if (Date.now() - at > 60_000) continue;
+    if (isPrimary) answerTaken(null, id, session, behavior, sure);
+    else if (ipcRelay?.takesQuestions()) ipcRelay.send(tookFrame(id)!);
+  }
 }
 
 const olderPrimaryNote = () =>
@@ -4350,6 +4435,13 @@ function passVerdict(id: string, behavior: "allow" | "deny"): void {
   const q = asked.get(id);
   if (!q || q.outcome) return;
   asked.delete(id);
+  given.set(id, {
+    session: q.session,
+    behavior,
+    sure: q.callId !== undefined,
+    at: Date.now(),
+  });
+  if (given.size > 100) given.delete(given.keys().next().value!);
   if (q.callId)
     verdicts.set(id, { q, allow: behavior === "allow", at: Date.now() });
   void mcp
@@ -4368,7 +4460,12 @@ function settle(q: Asked, outcome: Outcome): void {
     q.outcome = outcome; // for passOnAll
     return;
   }
-  if (asked.delete(q.id) && q.passedOn) tellDesk(q.id, outcome);
+  if (!asked.delete(q.id)) return;
+  if (q.passedOn) tellDesk(q.id, outcome);
+  else
+    logDiag(
+      `permission_request ${q.id} ${outcome} before relaying; not sent\n`,
+    );
 }
 
 function tellDesk(id: string, outcome: Outcome): void {
@@ -4416,22 +4513,24 @@ const modified = (file: string): number => {
 
 // Whether a transcript is this session's, and what it looked like when that
 // was found to be unknown: it is not read again until something changed.
-const isOurs = new Map<string, true | string>();
+const isOurs = new Map<string, true | { state: string; at: number }>();
+const OURS_AGAIN_MS = 10_000;
 function holdsOwnCall(file: string): boolean {
   const known = isOurs.get(file);
   if (known === true) return true;
   const state = `${modified(file)}/${ownCalls.at(-1)}`;
-  if (known === state) return false;
+  if (known && (known.state === state || Date.now() - known.at < OURS_AGAIN_MS))
+    return false;
   const { text } = readLinesFrom(file, 0);
   const ours = ownCalls.some((id) => text.includes(id));
-  isOurs.set(file, ours || state);
+  isOurs.set(file, ours || { state, at: Date.now() });
   return ours;
 }
 
 /** Where this session's call may be written: its own transcript and its
  *  subagents'. After /clear it writes to a new one, whose name nothing here is
- *  told: once its own has gone quiet, the folder's other recent ones count,
- *  but only one that holds a call this server received. Another session in
+ *  told: when the call is not in its own soon, the folder's other recent ones
+ *  count, but only one that holds a call this server received. Another session in
  *  that folder may be asking the very same thing, and its answer must not
  *  close this question. */
 function transcripts(since: number): string[] {
@@ -4447,12 +4546,13 @@ function transcripts(since: number): string[] {
       return [];
     }
   };
-  if (!recent(own) && ownCalls.length > 0)
-    return [own, ...inside(transcriptDir, false).filter(holdsOwnCall)];
-  return [
+  const files = [
     own,
     ...inside(join(transcriptDir, CLAUDE_SESSION, "subagents"), true),
   ];
+  if (ownCalls.length > 0 && Date.now() - since > 5000)
+    files.push(...inside(transcriptDir, false).filter(holdsOwnCall));
+  return files;
 }
 
 /** A file's whole lines from byte `from` on, or its last part when that is a
@@ -4492,7 +4592,7 @@ function readOutcome(q: Asked): Outcome | undefined {
     if (!text) continue;
     if (q.callId !== undefined)
       return readTranscript(text).results.get(q.callId)?.outcome;
-    const call = findCall(text, q);
+    const call = findCall(text, q, spentCalls);
     if (!call) continue;
     if (call === "unclear") {
       q.unclear = true;
@@ -4500,6 +4600,7 @@ function readOutcome(q: Asked): Outcome | undefined {
     }
     q.callId = call.id;
     q.file = file;
+    spend(call.id);
     return call.outcome;
   }
   return undefined;
@@ -4544,7 +4645,7 @@ function rememberCall(callId: unknown): void {
 
 /** A call reached this server: it was allowed, whatever the transcript says
  *  about it yet. */
-function callArrived(name: string, args: unknown, callId: unknown): void {
+function callArrived(name: string, args: unknown, callId: unknown): boolean {
   for (const q of asked.values()) {
     if (q.outcome) continue;
     const same =
@@ -4552,8 +4653,11 @@ function callArrived(name: string, args: unknown, callId: unknown): void {
         ? q.callId === callId
         : (q.tool === name || q.tool.endsWith(`__${name}`)) &&
           sameCall(q.preview, (args ?? {}) as Record<string, unknown>);
-    if (same && q.passedOn) return settle(q, "allowed");
+    if (!same || !q.passedOn) continue;
+    settle(q, "allowed");
+    return true;
   }
+  return false;
 }
 
 /** The owner's message was just handed to this session. When it stands still
@@ -4613,8 +4717,12 @@ function tryClaimPermissionReply(
         mayAnswer(chatId, [c]) &&
         (!backlog || typedAt >= c.at - 5000),
     );
-    if (left.length === 1) {
-      left[0]!.answer ??= reply.behavior;
+    // One question can have more cards than one; two sessions' are two.
+    if (
+      left.length > 0 &&
+      left.every((c) => c.q.session === left[0]!.q.session)
+    ) {
+      for (const c of left) c.answer ??= reply.behavior;
       return true;
     }
     const over = desk.closedById(reply.requestId);
@@ -6069,20 +6177,25 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   // approved): a card not sent yet is not sent, one that was is settled.
   const callId = req.params._meta?.["claudecode/toolUseId"];
   rememberCall(callId);
-  const answered = permissionHold.toolRan(
-    req.params.name,
-    req.params.arguments,
-    (id) => {
-      const known = asked.get(id)?.callId;
-      return known && callId ? known === callId : undefined;
-    },
-  );
-  if (answered) {
-    asked.delete(answered);
-    logDiag(
-      `permission_request ${answered} approved before relaying; not sent\n`,
+  // One call answers one question, the one asked first: not the held one while
+  // its twin is on the phone.
+  if (!callArrived(req.params.name, req.params.arguments, callId)) {
+    const answered = permissionHold.toolRan(
+      req.params.name,
+      req.params.arguments,
+      (id) => {
+        const known = asked.get(id)?.callId;
+        return known && callId ? known === callId : undefined;
+      },
     );
-  } else callArrived(req.params.name, req.params.arguments, callId);
+    if (answered) {
+      asked.delete(answered);
+      logDiag(
+        `permission_request ${answered} approved before relaying; not sent\n`,
+      );
+    }
+  }
+  spend(callId);
   // No live connection and nothing to relay to — answer immediately
   // with today's stub text instead of letting the call queue on a dead
   // socket. Same shape the startup stub used to return (no isError, no

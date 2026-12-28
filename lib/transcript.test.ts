@@ -57,6 +57,12 @@ describe("reading an answer from the transcript", () => {
     ).toEqual({ id: "t1" });
   });
 
+  test("a call that was another question's, or ran before, is not this one's", () => {
+    const over = `${call("t1", { command: "touch a.txt" })}\n${result("t1", "ok")}`;
+    expect(findCall(over, request)?.toString()).toBeTruthy();
+    expect(findCall(over, request, new Set(["t1"]))).toBeNull();
+  });
+
   test("two calls that fit: it says so instead of taking one", () => {
     const two = `${call("t1", { command: "touch a.txt" })}\n${call("t2", { command: "touch a.txt" })}`;
     expect(findCall(two, request)).toBe("unclear");

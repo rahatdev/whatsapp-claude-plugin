@@ -409,6 +409,31 @@ describe("a permission question reaches the owner's phone", () => {
     await until(() => answers(coach, "wwwww").length > 0);
   }, 20000);
 
+  test("the same thing asked again at once is a new question", async () => {
+    const input = { command: "make again" };
+    called("toolu_r1", input, "Bash");
+    ask(nora, "aabbb", input, "Bash");
+    await cardOf("aabbb");
+    write("user", {
+      type: "tool_result",
+      tool_use_id: "toolu_r1",
+      content: "ok",
+    });
+    await until(() => edits("aabbb").length === 1);
+    // Its call is not in the transcript yet, the first one's answer is.
+    ask(nora, "aaccc", input, "Bash");
+    await cardOf("aaccc");
+    await settle();
+    expect(edits("aaccc")).toEqual([]);
+    await says("no aaccc");
+    await until(() => answers(nora, "aaccc").length > 0);
+    // Which call that was is not known, and the card does not pretend.
+    await until(() => edits("aaccc").length === 1);
+    expect(edits("aaccc")[0].content.text).toContain(
+      "unless it was answered on the Mac first",
+    );
+  }, 20000);
+
   test("a no that came after a yes on the Mac: the card does not claim it counted", async () => {
     const input = { command: "sleep 60" };
     called("toolu_late", input, "Bash");

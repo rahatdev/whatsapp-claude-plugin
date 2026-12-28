@@ -38,8 +38,16 @@ export type IpcMessage =
   // owner's answer.
   | { type: "card"; id: unknown; card: unknown }
   | { type: "verdict"; id: unknown; behavior: unknown }
-  // secondary -> primary: that answer arrived.
-  | { type: "took"; id: unknown };
+  // secondary -> primary: the answer it gave its Claude Code, which may be an
+  // earlier one than the last it was sent. `sure` when it can tell whether
+  // that was in time.
+  | {
+      type: "took";
+      id: unknown;
+      session: unknown;
+      behavior: unknown;
+      sure: unknown;
+    };
 
 // Windows named pipes live in a fixed, flat namespace (\\.\pipe\<name>), not
 // an arbitrary filesystem path - unlike Unix domain sockets, which can just
