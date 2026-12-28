@@ -13,6 +13,9 @@
 //
 // A request nobody approves is still always relayed, only that much later.
 
+import { previewArgs } from "./permission-card";
+import { sameCall } from "./transcript";
+
 /** How long a request waits before it is relayed. */
 export const DEFAULT_PERMISSION_HOLD_MS = 3000;
 
@@ -32,28 +35,49 @@ export function previewChatId(inputPreview: string): string | undefined {
   return inputPreview.match(/"chat_id"\s*:\s*"([^"]+)"/)?.[1];
 }
 
+/** The start of the text a cut-off preview shows, if any. */
+function previewText(inputPreview: string): string | undefined {
+  const raw = inputPreview.match(/"text"\s*:\s*"((?:[^"\\]|\\.)*)/s)?.[1];
+  if (raw === undefined) return undefined;
+  try {
+    return JSON.parse(`"${raw.replace(/\n/g, " ")}"`);
+  } catch {
+    return raw;
+  }
+}
+const folded = (s: string) => s.replace(/\s+/g, " ").trim();
+
 /** Whether a call of `toolName` (the bare name this server registered, such
  *  as "reply") with `args` is the call a request for `requestTool` (Claude
  *  Code's full name, such as "mcp__plugin_whatsapp-channel_whatsapp__reply")
- *  was asking about. */
+ *  was asking about. It has to be that call and not one like it, or a question
+ *  that is still open would be dropped as answered. */
 export function callMatchesRequest(
   requestTool: string,
-  requestChatId: string | undefined,
+  inputPreview: string,
   toolName: string,
   args: unknown,
 ): boolean {
   if (requestTool !== toolName && !requestTool.endsWith(`__${toolName}`)) {
     return false;
   }
-  if (requestChatId === undefined) return true;
-  const chat = (args as { chat_id?: unknown } | null | undefined)?.chat_id;
-  return typeof chat === "string" && chat === requestChatId;
+  if (previewArgs(inputPreview)) return sameCall(inputPreview, args ?? {});
+  // Cut short, by a Claude Code before 2.1.211: what it does show has to fit.
+  const { chat_id, text } = (args ?? {}) as Record<string, unknown>;
+  const chat = previewChatId(inputPreview);
+  if (chat !== undefined && chat !== chat_id) return false;
+  const start = previewText(inputPreview);
+  return (
+    start === undefined ||
+    (typeof text === "string" &&
+      folded(text).startsWith(folded(start.replace(/(…|\.\.\.)$/, ""))))
+  );
 }
 
 type Held = {
   requestId: string;
   tool: string;
-  chatId: string | undefined;
+  preview: string;
   timer: ReturnType<typeof setTimeout>;
 };
 
@@ -77,7 +101,7 @@ export class PermissionHold {
     const entry: Held = {
       requestId,
       tool,
-      chatId: previewChatId(inputPreview),
+      preview: inputPreview,
       timer: setTimeout(() => {
         this.held = this.held.filter((h) => h !== entry);
         send();
@@ -87,10 +111,18 @@ export class PermissionHold {
   }
 
   /** A tool call reached this server: drop the oldest held request it
-   *  answers. Returns that request's id, or undefined when none matched. */
-  toolRan(toolName: string, args: unknown): string | undefined {
-    const i = this.held.findIndex((h) =>
-      callMatchesRequest(h.tool, h.chatId, toolName, args),
+   *  answers. Returns that request's id, or undefined when none matched.
+   *  `isCall` knows better, when it does: whether a request is about this very
+   *  call. Undefined when it cannot tell. */
+  toolRan(
+    toolName: string,
+    args: unknown,
+    isCall: (requestId: string) => boolean | undefined = () => undefined,
+  ): string | undefined {
+    const i = this.held.findIndex(
+      (h) =>
+        isCall(h.requestId) ??
+        callMatchesRequest(h.tool, h.preview, toolName, args),
     );
     if (i < 0) return undefined;
     const [entry] = this.held.splice(i, 1);

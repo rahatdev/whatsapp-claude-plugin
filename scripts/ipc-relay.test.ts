@@ -3,7 +3,12 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ownStartTime, sleep, startFakePrimary } from "./ipc-test-helpers";
+import {
+  ownStartTime,
+  sleep,
+  startFakePrimary,
+  cleanEnv,
+} from "./ipc-test-helpers";
 
 // Reviewer finding: connectToPrimary() calling
 // s.unref() on the relay socket wedges startup dead on this runtime, because
@@ -36,7 +41,7 @@ describe("ipc relay (secondary)", () => {
 
     const primary = await startFakePrimary(dir, token);
     const child = spawn("bun", [SERVER], {
-      env: { ...process.env, WHATSAPP_STATE_DIR: dir },
+      env: { ...cleanEnv(), WHATSAPP_STATE_DIR: dir },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -126,7 +131,7 @@ describe("ipc relay (secondary)", () => {
       params: notifyParams,
     });
     const child = spawn("bun", [SERVER], {
-      env: { ...process.env, WHATSAPP_STATE_DIR: dir },
+      env: { ...cleanEnv(), WHATSAPP_STATE_DIR: dir },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -214,7 +219,7 @@ describe("ipc relay (secondary)", () => {
       },
     ]);
     const env: Record<string, string | undefined> = {
-      ...process.env,
+      ...cleanEnv(),
       WHATSAPP_STATE_DIR: dir,
       WHATSAPP_SELF_CHAT_SESSION: "nora",
       CLAUDE_CODE_AGENT: agent,
