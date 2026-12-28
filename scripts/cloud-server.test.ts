@@ -1,3 +1,4 @@
+import { cleanEnv } from "./ipc-test-helpers";
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
@@ -61,7 +62,7 @@ async function startCloudServer(
   const port = reserve.port;
   reserve.stop(true);
   const environment = {
-    ...process.env,
+    ...cleanEnv(),
     WHATSAPP_STATE_DIR: dir,
     WHATSAPP_PROVIDER: "cloud-api",
     WHATSAPP_CLOUD_PHONE_NUMBER_ID: "12345",

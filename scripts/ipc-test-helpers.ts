@@ -14,6 +14,20 @@ export function ownStartTime(): string {
   return start;
 }
 
+/** This process's environment without what a session gives its own server. Run
+ *  inside one, the tests would otherwise hand their servers its session, its
+ *  folder and its WHATSAPP_ROUTES_FILE, and pass or fail with that file. */
+export function cleanEnv(): Record<string, string | undefined> {
+  return Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) =>
+        !key.startsWith("WHATSAPP_") &&
+        key !== "CLAUDE_CODE_SESSION_ID" &&
+        key !== "CLAUDE_PROJECT_DIR",
+    ),
+  );
+}
+
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // A fake primary that speaks the real protocol: acks a matching hello, then

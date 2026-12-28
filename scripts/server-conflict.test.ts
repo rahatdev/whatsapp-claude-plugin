@@ -1,3 +1,4 @@
+import { cleanEnv } from "./ipc-test-helpers";
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -29,7 +30,7 @@ describe("conflict mode", () => {
     writeFileSync(handoff, "886900000000@s.whatsapp.net");
 
     const child = spawn("bun", [SERVER], {
-      env: { ...process.env, WHATSAPP_STATE_DIR: dir },
+      env: { ...cleanEnv(), WHATSAPP_STATE_DIR: dir },
       stdio: ["pipe", "ignore", "pipe"],
       windowsHide: true,
     });
@@ -67,7 +68,7 @@ describe("stale role file sweep", () => {
     writeFileSync(notOurs, "primary");
 
     const child = spawn("bun", [SERVER], {
-      env: { ...process.env, WHATSAPP_STATE_DIR: dir },
+      env: { ...cleanEnv(), WHATSAPP_STATE_DIR: dir },
       stdio: ["pipe", "ignore", "pipe"],
       windowsHide: true,
     });

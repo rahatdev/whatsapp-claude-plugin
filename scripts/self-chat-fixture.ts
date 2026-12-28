@@ -10,6 +10,7 @@
 // Call startSelfChatServer() at the top level of a test file: it registers
 // the beforeAll/afterAll that spawn and stop the server.
 
+import { cleanEnv } from "./ipc-test-helpers";
 import { afterAll, beforeAll, expect } from "bun:test";
 import { spawn } from "node:child_process";
 import {
@@ -284,7 +285,7 @@ export function startSelfChatServer(options: SelfChatServerOptions = {}) {
     });
     port = reserve.port;
     reserve.stop(true);
-    const env = { ...process.env };
+    const env = { ...cleanEnv() };
     for (const key of Object.keys(env))
       if (
         key.startsWith("WHATSAPP_") ||

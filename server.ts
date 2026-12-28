@@ -4070,6 +4070,8 @@ async function sendCard(entry: Open<Origin>, lead?: string): Promise<void> {
 
 function sendWaitingCards(): void {
   closeLeftCards();
+  if (sock && linkOpen)
+    for (const update of waitingUpdates.splice(0)) void update();
   for (const entry of desk.all()) if (!hasCard(entry)) void sendCard(entry);
 }
 
@@ -4132,37 +4134,53 @@ function tellHeld(origin: Origin, session: string, question: string): void {
   );
 }
 
-/** Rewrites cards so their buttons are gone. One too old to edit gets a line
- *  below it instead. */
+// Card updates that could not be made: no connection just then. Made when
+// there is one (sendWaitingCards), or a card would keep buttons that do
+// nothing.
+const waitingUpdates: (() => Promise<void>)[] = [];
+const UPDATE_TRIES = 3;
+
+/** Sends one card's new text, as an edit or as a message of its own. */
+async function updateCard(
+  card: Card,
+  text: string,
+  edit: boolean,
+  tries = UPDATE_TRIES,
+): Promise<void> {
+  if (!sock || !linkOpen) {
+    waitingUpdates.push(() => updateCard(card, text, edit, tries));
+    return;
+  }
+  // Nothing more goes to a chat that is no longer the owner's.
+  const target = permissionTarget(loadAccess());
+  if (!target || !isAllowedJid(card.chat, [target])) return;
+  const key = { remoteJid: card.chat, fromMe: true, id: card.id };
+  try {
+    await sendTracked(card.chat, edit ? { text, edit: key } : { text });
+  } catch (e) {
+    logDiag(`${LOG_PREFIX}: a permission card was not updated: ${e}\n`);
+    if (tries > 1)
+      waitingUpdates.push(() => updateCard(card, text, edit, tries - 1));
+  }
+}
+
+/** Rewrites cards so their buttons are gone. When every one is too old to
+ *  edit, a message says it instead. */
 async function redraw(
   cards: readonly (Card & { at: number })[],
   entry: Open<Origin>,
   how: string,
-  // Whether it is worth a message where the card cannot be edited. Not for the
-  // owner's own answer: they know what they did.
+  // Whether it is worth that message. Not for the owner's own answer: they
+  // know what they did.
   news = true,
 ): Promise<void> {
-  const target = permissionTarget(loadAccess());
   const text = closedText(entry.q, how, entry.to);
-  const update = async (card: Card, edit: boolean) => {
-    // Nothing more goes to a chat that is no longer the owner's.
-    if (!sock || !target || !isAllowedJid(card.chat, [target])) return;
-    const key = { remoteJid: card.chat, fromMe: true, id: card.id };
-    await sendTracked(card.chat, edit ? { text, edit: key } : { text }).catch(
-      (e) =>
-        logDiag(
-          `${LOG_PREFIX}: permission card ${entry.q.id} not updated: ${e}\n`,
-        ),
-    );
-  };
   const editable = cards.filter(
-    (card) =>
-      !(sock instanceof CloudApiSocket) &&
-      Date.now() - card.at < EDIT_WINDOW_MS,
+    (card) => PROVIDER !== "cloud-api" && Date.now() - card.at < EDIT_WINDOW_MS,
   );
-  for (const card of editable) await update(card, true);
+  for (const card of editable) await updateCard(card, text, true);
   if (editable.length === 0 && news && cards.length > 0)
-    await update(cards.at(-1)!, false);
+    await updateCard(cards.at(-1)!, text, false);
 }
 
 function questionOver(entry: Open<Origin>, how: string, news = true): void {
@@ -4324,7 +4342,7 @@ function passOnAll(): void {
 }
 
 const olderPrimaryNote = () =>
-  "Permission questions of this session do NOT reach the phone: the session that holds the WhatsApp connection runs an older version of this plugin. Restart that session first, then this one.";
+  "Permission questions of this session do NOT reach the phone: the session that holds the WhatsApp connection runs an older version of this plugin. Restart every session on this WhatsApp account, so that none of the older version can take the connection.";
 
 /** The owner's answer, for this session's Claude Code. Only to a question it
  *  asked and that is still open. */

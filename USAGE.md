@@ -196,7 +196,7 @@ Everything a model or a contact may have written stands behind a quote bar, belo
 
 The session must be started with the channel flag, or Claude Code does not pass its questions on.
 A card that cannot be sent is tried again every few seconds, and `diag.log` on the holding session says why.
-If the session that holds the connection runs a version before 0.37.0, the others cannot send their questions through it; their `status` tool says so. Restart that session first.
+If the session that holds the connection runs a version before 0.37.0, the others cannot send their questions through it; their `status` tool says so. Restart every session on the account: when the one that holds the connection closes, any other can take it over, an older one too.
 
 A question waits 3 seconds before it is sent.
 If it is answered in that time, by a hook or in the terminal, no card is sent.

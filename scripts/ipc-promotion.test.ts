@@ -4,7 +4,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ipcSocketPath } from "./ipc";
-import { ownStartTime, sleep, startFakePrimary } from "./ipc-test-helpers";
+import {
+  ownStartTime,
+  sleep,
+  startFakePrimary,
+  cleanEnv,
+} from "./ipc-test-helpers";
 
 // Exercises a secondary's auto-promotion and degradation when its primary
 // disappears, against a real server.ts child process the same way
@@ -66,7 +71,7 @@ async function startSecondaryRig(
   const primary = await startFakePrimary(dir, token);
   const child = spawn("bun", [SERVER], {
     env: {
-      ...process.env,
+      ...cleanEnv(),
       WHATSAPP_STATE_DIR: dir,
       WHATSAPP_PHONE_NUMBER: "",
       WHATSAPP_ACCOUNT_NAME: "",

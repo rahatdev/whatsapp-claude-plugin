@@ -525,6 +525,17 @@ describe("a permission question reaches the owner's phone", () => {
     await holder.control("/open");
     await cardOf("kkkkk");
     expect(cards("kkkkk")).toHaveLength(1);
+    // And what is settled while it is away is drawn when it is back.
+    const input = { chat_id: CLINIC, text: "Settled offline" };
+    called("toolu_z", input);
+    ask(nora, "zzzzz", input);
+    await cardOf("zzzzz");
+    await holder.control("/close");
+    refused("toolu_z");
+    await pause(1500);
+    expect(edits("zzzzz")).toEqual([]);
+    await holder.control("/open");
+    await until(() => edits("zzzzz").length === 1);
   }, 20000);
 
   test("the connection moves to another session: the card already sent still answers", async () => {
