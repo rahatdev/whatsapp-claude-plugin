@@ -4243,9 +4243,15 @@ function ownTranscript(): string | null {
   return join(transcriptDir, file);
 }
 
-/** Where this session's call may be written: its own transcript, its
- *  subagents', then the folder's other recent ones, for a session that was
- *  given a new id since (/clear). */
+// The ids of the calls Claude Code made to this server, newest last. They are
+// unique, so a transcript that has one of them is this session's.
+const ownCalls: string[] = [];
+
+/** Where this session's call may be written: its own transcript and its
+ *  subagents'. After /clear it writes to a new one, whose name nothing here is
+ *  told: then the folder's other recent ones, but only one that holds a call
+ *  this server received. Another session in that folder may be asking the very
+ *  same thing, and its answer must not close this question. */
 function transcripts(since: number): string[] {
   const own = ownTranscript();
   if (!own) return [];
@@ -4268,7 +4274,12 @@ function transcripts(since: number): string[] {
   return [
     own,
     ...inside(join(transcriptDir, CLAUDE_SESSION, "subagents"), true),
-    ...inside(transcriptDir, false),
+    ...(ownCalls.length > 0 ? inside(transcriptDir, false) : []).filter(
+      (file) => {
+        const { text } = readLinesFrom(file, 0);
+        return ownCalls.some((id) => text.includes(id));
+      },
+    ),
   ];
 }
 
@@ -4337,6 +4348,13 @@ setInterval(() => {
       tellDesk(id, outcome);
   }
 }, 1000).unref();
+
+/** Remembers a call id (see ownCalls). */
+function rememberCall(callId: unknown): void {
+  if (typeof callId !== "string" || !callId) return;
+  ownCalls.push(callId);
+  if (ownCalls.length > 50) ownCalls.shift();
+}
 
 /** A call reached this server: it was allowed, whatever the transcript says
  *  about it yet. */
@@ -5855,11 +5873,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     req.params.name,
     req.params.arguments,
   );
-  callArrived(
-    req.params.name,
-    req.params.arguments,
-    req.params._meta?.["claudecode/toolUseId"],
-  );
+  const callId = req.params._meta?.["claudecode/toolUseId"];
+  rememberCall(callId);
+  callArrived(req.params.name, req.params.arguments, callId);
   if (answered) {
     asked.delete(answered);
     logDiag(

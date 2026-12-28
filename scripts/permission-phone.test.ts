@@ -318,6 +318,58 @@ describe("a permission question reaches the owner's phone", () => {
     expect(cards("iiiii")).toEqual([]);
   }, 20000);
 
+  test("another session in the folder is asked the same: its answer is not this one's", async () => {
+    const input = { command: "git push" };
+    const other = join(folder, "22222222-bbbb.jsonl");
+    const line = (type: string, block: unknown) =>
+      JSON.stringify({
+        type,
+        timestamp: new Date().toISOString(),
+        message: { content: [block] },
+      }) + "\n";
+    const refusal = {
+      type: "tool_result",
+      tool_use_id: "toolu_theirs",
+      is_error: true,
+      content: "The user doesn't want to proceed with this tool use.",
+    };
+    ask(nora, "ttttt", input, "Bash");
+    await cardOf("ttttt");
+    writeFileSync(
+      other,
+      line("assistant", {
+        type: "tool_use",
+        id: "toolu_theirs",
+        name: "Bash",
+        input,
+      }) + line("user", refusal),
+    );
+    await pause(2500);
+    expect(edits("ttttt")).toEqual([]);
+    // After /clear this session writes there itself: a call it made here shows.
+    nora.send({
+      jsonrpc: "2.0",
+      id: 9001,
+      method: "tools/call",
+      params: {
+        name: "status",
+        arguments: {},
+        _meta: { "claudecode/toolUseId": "toolu_status" },
+      },
+    });
+    appendFileSync(
+      other,
+      line("assistant", {
+        type: "tool_use",
+        id: "toolu_status",
+        name: "status",
+        input: {},
+      }),
+    );
+    await until(() => edits("ttttt").length === 1);
+    expect(edits("ttttt")[0].content.text).toStartWith("☑️ *Already denied*");
+  }, 20000);
+
   test("a no that came after a yes on the Mac: the card does not claim it counted", async () => {
     const input = { command: "sleep 60" };
     called("toolu_late", input, "Bash");
