@@ -79,7 +79,7 @@ WhatsApp (phone) ←─ Baileys ─→ MCP Server (server.ts) ←─ stdio ─�
                             └─ inbox/     (attachments, pruned to the same horizon as messages.jsonl)
 ```
 
-- **`server.ts`** — the entire MCP server in one file (~8400 lines; re-check with
+- **`server.ts`** — the entire MCP server in one file (~8500 lines; re-check with
   `wc -l` rather than trusting this number). MCP tools exposed to Claude: `reply`,
   `send_poll`, `react`, `set_presence`, `download_attachment`, `edit_message`, `status`,
   `unreplied`, `catch_up`, `list_groups`, `mark_read`.

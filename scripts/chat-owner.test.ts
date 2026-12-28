@@ -19,6 +19,7 @@ const OPEN = "120363000000000002@g.us"; // nobody's, only when mentioned
 const CLINIC = "60999000111@s.whatsapp.net";
 const CLINIC_LID = "888000999000@lid"; // the same person
 const MUM = "15550002222@s.whatsapp.net";
+const MUM_LID = "777000222000@lid";
 
 const env = { WHATSAPP_SELF_CHAT_SESSION: "nora" };
 const settle = () => pause(500);
@@ -36,7 +37,7 @@ describe("every chat has one owner", () => {
   });
   writeFileSync(
     join(wa.dir, "lid-map.json"),
-    JSON.stringify({ [CLINIC_LID]: CLINIC }),
+    JSON.stringify({ [CLINIC_LID]: CLINIC, [MUM_LID]: MUM }),
   );
   writeFileSync(
     join(wa.dir, "tasks.md"),
@@ -213,6 +214,14 @@ describe("every chat has one owner", () => {
     const say = (name: string) =>
       dyla.say("reply", { chat_id: CLUB, text: `@${name}`, mentions: [name] });
     expect(await say("Mum")).toBe(await say("Nobody At All"));
+    // Nor does asking for a person's hidden id tell their number.
+    const asked = await dyla.say("catch_up", { chat: MUM_LID });
+    expect(asked).toContain(`No chat on record matching "${MUM_LID}"`);
+    expect(asked).not.toContain("15550002222");
+    // The session it belongs to finds the chat under either.
+    expect(await nora.say("catch_up", { chat: MUM_LID })).toContain(
+      "mumsecret",
+    );
     expect(await dyla.say("status")).not.toContain("Allowed contacts");
   }, 20000);
 

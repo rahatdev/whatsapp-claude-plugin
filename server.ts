@@ -985,8 +985,9 @@ function saveUnseen(): void {
 function loadUnseen(): void {
   try {
     const ids: unknown = JSON.parse(readFileSync(UNSEEN_FILE, "utf8"));
-    if (Array.isArray(ids))
-      for (const id of ids) if (typeof id === "string") handedToNobody.add(id);
+    if (!Array.isArray(ids)) return;
+    for (const id of ids) if (typeof id === "string") handedToNobody.add(id);
+    unseenOnDisk = JSON.stringify(ids);
   } catch {} // none yet
 }
 
@@ -5436,7 +5437,13 @@ function assertSameChat(
 async function mentionsOfMembers(
   chatId: string,
   named: string[],
+  caller: string,
 ): Promise<MentionPair[]> {
+  const no = new Error(
+    "a mention is not somebody of this chat, or not clear; use the user_id from their message, or send it without the tag",
+  );
+  // Who is in a chat that is not its own is not for it either.
+  if (chatsNow().heldFrom(chatId, caller)) throw no;
   const people = chatId.endsWith("@g.us")
     ? (
         await withTimeout(
@@ -5457,16 +5464,15 @@ async function mentionsOfMembers(
     Object.entries(contactsMap).filter(([key]) => keys.has(key)),
   );
   try {
-    const pairs = mentionsInChat(
-      normalizeMentionJids(named, lidMap, jidNormalizedUser, theirs),
-      people,
+    const pairs = normalizeMentionJids(
+      named,
+      lidMap,
       jidNormalizedUser,
+      theirs,
     );
-    if (pairs.every((m) => m.inChat)) return pairs;
+    if (pairs.every((m) => keys.has(contactKey(m.jid)))) return pairs;
   } catch {}
-  throw new Error(
-    "a mention is not somebody of this chat, or not clear; use the user_id from their message, or send it without the tag",
-  );
+  throw no;
 }
 
 /** The ids a send into this chat answers: what waits there now. In a chat that
@@ -5607,7 +5613,7 @@ const handleToolCall = async (
         const named = rawMentions.filter((m) => !isAllToken(m));
         let mentionJids =
           blind && named.length
-            ? await mentionsOfMembers(chat_id, named)
+            ? await mentionsOfMembers(chat_id, named, caller)
             : normalizeMentionJids(
                 named,
                 lidMap,
@@ -6065,7 +6071,8 @@ const handleToolCall = async (
           lines.push(`DM policy: ${access.dmPolicy}`);
           const view = chatsNow();
           const blind = view.isBlind(caller);
-          if (!blind) lines.push(`Allowed contacts: ${access.allowFrom.length}`);
+          if (!blind)
+            lines.push(`Allowed contacts: ${access.allowFrom.length}`);
           const groups = Object.entries(access.groups).filter(
             ([gid]) => !blind || !view.heldFrom(gid, caller),
           );
@@ -6198,17 +6205,11 @@ const handleToolCall = async (
         const asked = String(args.chat ?? "")
           .trim()
           .toLowerCase();
-        // A person's chat under whichever of their two ids it is logged.
-        const want =
-          (/@(lid|s\.whatsapp\.net)$/.test(asked) &&
-            !byChat.has(asked) &&
-            [...byChat.keys()].find((id) => sameChat(id, asked))) ||
-          asked;
         // Session start is COUNTS ONLY (owner, 2026-09-05). Message text
         // appears in exactly one place - when a chat is named - so opening a
         // session no longer reads every letter in the mailbox aloud.
         const counts: ChatCount[] = [];
-        const access = want ? null : loadAccess();
+        const access = asked ? null : loadAccess();
         // Chats that belong to another session: named and counted, never shown.
         // To a session that is to know nothing of them they are not there.
         const view = chatsNow();
@@ -6219,9 +6220,19 @@ const handleToolCall = async (
             bucket.entries = bucket.entries.filter((e) =>
               view.maySee(e, caller),
             );
-            bucket.unreplied = unrepliedFor(caller, chatId).entries.length;
+            bucket.unreplied = unrepliedFor(caller, chatId).entries.filter(
+              (e) => e.chat_id === chatId,
+            ).length;
           }
         }
+        // A person's chat under whichever of their two ids it is logged. Only
+        // after the loop above: a chat that is not this session's must not even
+        // tell that person's other id.
+        const want =
+          (/@(lid|s\.whatsapp\.net)$/.test(asked) &&
+            !byChat.has(asked) &&
+            [...byChat.keys()].find((id) => sameChat(id, asked))) ||
+          asked;
         const heldLines: string[] = [];
         // UNIQUENESS, not a length floor. Resolved up front over every chat, so
         // an ambiguous `chat` asks which one is meant instead of printing
@@ -6308,7 +6319,7 @@ const handleToolCall = async (
               // can ask or pick. Falling through to "no chat on record" here
               // would hide a real match behind a wrong answer.
               ambiguous ||
-              (heldLines.length ? "" : `No chat on record matching "${want}".`)
+              (heldLines.length ? "" : `No chat on record matching "${asked}".`)
           : // "Nothing waiting" and "nothing on record at all" are different
             // answers and only one of them is reassuring. An empty log means a
             // fresh install - or a bridge silently receiving nothing, which is
@@ -7692,8 +7703,7 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   });
   // The group's session left while a voice note was transcribed: nobody is
   // working on this.
-  if (!handed && chatsNow().isOwned(remoteJid))
-    typing.stop(remoteJid);
+  if (!handed && chatsNow().isOwned(remoteJid)) typing.stop(remoteJid);
   // Handed to the agent: "typing…" stays up (started before media handling)
   // until it replies here (the reply tool stops it) or
   // WHATSAPP_TYPING_MAX_MINUTES runs out.
