@@ -15,7 +15,15 @@ export type IpcMessage =
   // session and routes: who is connecting (WHATSAPP_SESSION_ID) and the routes
   // file it was given (WHATSAPP_ROUTES_FILE), absent when it has none. Added in
   // 0.36.0; an older side reads only the token.
-  | { type: "hello"; token: string; session?: unknown; routes?: unknown }
+  // name (0.38.0): what the session is called, "" when it has none; absent
+  // from an older one.
+  | {
+      type: "hello";
+      token: string;
+      session?: unknown;
+      routes?: unknown;
+      name?: unknown;
+    }
   | { type: "call"; id: string; name: string; args: Record<string, unknown> }
   | { type: "result"; id: string; result: unknown }
   | { type: "notify"; method: string; params: unknown }
@@ -23,7 +31,8 @@ export type IpcMessage =
   // routes files this connection is held to. A type of its own, not a notify:
   // an older secondary skips a type it does not know, and passes every notify
   // on to its MCP client.
-  | { type: "routes"; files: unknown }
+  // chats (0.38.0): it holds back direct chats too, not groups alone.
+  | { type: "routes"; files: unknown; chats?: unknown }
   // Permission questions (0.37.0). Types of their own for the same reason.
   // primary -> secondary, before the hello ack: this primary takes them.
   | { type: "takes-questions" }

@@ -182,6 +182,18 @@ describe("what waits in a tied group", () => {
     expect(notices(late)).toEqual([]);
     late.leave();
   }, 40000);
+
+  test("everybody is told of it also when its session had been told before", async () => {
+    tie("owner");
+    const had = notices(owner).length;
+    await missed();
+    await until(() => notices(owner).length > had, 12000);
+    const before = notices(holder).length;
+    wa.route({});
+    await until(() => notices(holder).length > before, 12000);
+    await aLook();
+    expect(notices(holder).length).toBe(before + 1);
+  }, 40000);
 });
 
 // None of these sessions has the variables; what holds the groups back is a

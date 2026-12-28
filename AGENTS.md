@@ -19,7 +19,7 @@ claude.com/plugins.
   (2 connection payload fields are patched by `patch-baileys.mjs` via postinstall;
   rc12 brought the upstream message-spoofing and Noise initialization fixes; rc14
   is the first release whose spoofing guard still accepts the phone's own sync).
-- **Tests:** there IS a test suite — 52 `*.test.ts` files under `lib/` and
+- **Tests:** there IS a test suite — 53 `*.test.ts` files under `lib/` and
   `scripts/`, run with `bun test`. There is no `test` script in `package.json`;
   `bun test` finds them itself.
 - **Linting:** Trunk (prettier, markdownlint, shellcheck, shfmt, checkov, trufflehog).
@@ -72,12 +72,14 @@ WhatsApp (phone) ←─ Baileys ─→ MCP Server (server.ts) ←─ stdio ─�
                             ├─ polls.json       (send_poll's polls + the secret their votes need, 30 days)
                             ├─ .permission-cards.json  (cards of open permission questions, so the next
                             │                    primary knows them; ids and tool names, no text)
+                            ├─ .unseen-messages.json  (ids of waiting messages that no session was
+                            │                    handed; written only when chats have owners)
                             ├─ .aged-out-chats.json  (hashed chat_id -> when a WAITING line
                             │                    was pruned; 30 days; never written in static mode)
                             └─ inbox/     (attachments, pruned to the same horizon as messages.jsonl)
 ```
 
-- **`server.ts`** — the entire MCP server in one file (~7800 lines; re-check with
+- **`server.ts`** — the entire MCP server in one file (~8500 lines; re-check with
   `wc -l` rather than trusting this number). MCP tools exposed to Claude: `reply`,
   `send_poll`, `react`, `set_presence`, `download_attachment`, `edit_message`, `status`,
   `unreplied`, `catch_up`, `list_groups`, `mark_read`.

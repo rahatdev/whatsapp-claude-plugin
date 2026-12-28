@@ -57,6 +57,15 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.38.0",
+      notes: [
+        "With a routes file and WHATSAPP_SELF_CHAT_SESSION set, every chat belongs to one session.",
+        "A session with a group of its own is handed and shown that group and nothing else.",
+        "A session can be given one direct chat for a limited time (see ACCESS.md).",
+        "Restart every session on this account.",
+      ],
+    },
+    {
       version: "0.37.0",
       notes: [
         "Permission questions of every session reach your own chat, not only the connected one's.",

@@ -77,13 +77,15 @@ Created automatically when a group is added. Edit `config.md` to customize Claud
 
 ### One group for one session
 
+This is about groups. For direct messages, and for what belongs to nobody, see [One owner for every chat](#one-owner-for-every-chat) below.
+
 Every session on a machine shares the one WhatsApp connection, so each of them is handed every group's messages.
 A program that runs several sessions can tie a group to one of them instead.
 It writes a small JSON file and starts each session with two variables:
 
-| Variable               | What it is                                                                                                     |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `WHATSAPP_ROUTES_FILE` | Absolute path of the file. The plugin reads it and never writes it.                                            |
+| Variable               | What it is                                                                                                   |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `WHATSAPP_ROUTES_FILE` | Absolute path of the file. The plugin reads it and never writes it.                                          |
 | `WHATSAPP_SESSION_ID`  | This session's own id, as the file uses it. Read from the session's environment only, never from the `.env`. |
 
 ```json
@@ -105,6 +107,7 @@ It writes a small JSON file and starts each session with two variables:
 
 What holds for a tied group:
 
+- **Its session is handed that group and nothing else.** People you do not know may write there, so nothing of any other chat is put in front of the agent that answers them: no message, no name, no count. The exceptions are a direct chat you gave it, and the default session, both below.
 - **Its messages reach its session alone.** That covers everything that comes out of a chat: messages, edits, photos, voice notes once transcribed, poll votes, `/new` and the group's cron jobs.
 - **Other sessions learn two things about it**: whose it is and how many messages wait. `catch_up`, `unreplied`, `wait_for_messages`, `download_attachment` and `group_roster` give them no text, no sender and no media. They can still write there, but not mark its messages read, show "typing…" or answer what waits there.
 - **Files leave from its folder only**, whichever session sends them. The file that is checked is the file that is read. A link out of the folder is refused, so is a hard link, and so is anything in the channel's own directory or another account's, linked device or Cloud API, `inbox/` included. With [`WHATSAPP_ATTACH_DIRS`](./USAGE.md#restricting-which-files-can-be-attached) set, both rules apply.
@@ -133,6 +136,54 @@ It is not a wall between sessions that can read each other's files: `messages.js
 And it cannot stop a session that may write into `files` from copying something into it.
 
 With neither variable set, nothing changes.
+
+### One owner for every chat
+
+A session started for one task should not be handed every direct message you get.
+When a routes file is in use **and** [`WHATSAPP_SELF_CHAT_SESSION`](./USAGE.md#one-session-answers-whatsapp_self_chat_session) names a session, every chat belongs to one session, and only that one is handed and shown its messages:
+
+| Chat                                   | Belongs to                                                          |
+| -------------------------------------- | ------------------------------------------------------------------- |
+| A group in `routes`                    | Its session. While that one is not running, its messages wait.      |
+| A direct chat in `chats`, for its time | The session it was given to. After that, the default session again. |
+| Everything else, your own chat too     | The default session, the one `WHATSAPP_SELF_CHAT_SESSION` names.    |
+
+A group that nobody was given keeps its mention rule.
+While the default session is not running, its messages wait; it is told on its return in which chats.
+Every other session is handed nothing.
+Its `catch_up`, `unreplied`, `wait_for_messages`, `download_attachment`, `group_roster`, `list_groups` and `status` show it its own chats, and of the others not even that something waits.
+The default session is told whose a chat is and how many messages wait there, not what they say.
+Sending does not change: a session can still write to any allowed chat, and the answer goes to the session that chat belongs to.
+
+**Giving a session one direct chat.** The program that writes the routes file can add `chats`:
+
+```json
+{
+  "version": 1,
+  "routes": {},
+  "chats": {
+    "886912345678@s.whatsapp.net": {
+      "session": "session-2",
+      "name": "Iris",
+      "from": 1798448400000,
+      "until": 1798455600000
+    }
+  }
+}
+```
+
+- The key is the person's number or their `@lid`; both mean the same person.
+- `from` and `until` are in milliseconds since 1970 and at most 24 hours apart. An entry without them gives nothing.
+- The session sees what was said from `from` on, not what was written in that chat before.
+- It ends at `until`, when the entry is removed, or about 15 seconds after its session is gone. The default session then gets one notice with the number of messages that wait.
+- Two entries that give one person to two sessions give the chat to neither. Your own chat and a group cannot be given this way.
+
+No tool, no message and no session can do this: only what is written in the file counts.
+So the file is as good as the program that writes it, and an agent that may edit it can give itself a chat. Deny your agents that folder.
+As with groups, this is not a wall against a session that can run any command as your user. Such a session can read `messages.jsonl`, and it can connect to the plugin's local socket with a routes file of its own.
+
+Without `WHATSAPP_SELF_CHAT_SESSION`, direct messages and free groups go to every session that has no group of its own, as before, and `chats` still works.
+A session of a version before 0.38.0 does not say its name, so it is handed only what it was given by its id, and your own chat, which it sorts out itself. Restart every session on the account.
 
 ### LID identifiers
 
