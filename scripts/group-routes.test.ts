@@ -104,7 +104,7 @@ describe("sessions sharing one connection", () => {
     expect(owner.noteFor(id).params.content).toBe("is the cut ready?");
   }, 20000);
 
-  test("every other chat reaches everybody, as before", async () => {
+  test("every other chat reaches every session without a group of its own", async () => {
     const group = nextId();
     const dm = nextId();
     await wa.arrives({
@@ -116,7 +116,17 @@ describe("sessions sharing one connection", () => {
       message: { conversation: "hello you" },
     });
     for (const id of [group, dm])
-      await until(() => everyone().every((s) => s.noteFor(id)));
+      await until(() => others().every((s) => s.noteFor(id)));
+    await settle();
+    // People it does not work for write in its group: nothing else is for it.
+    for (const id of [group, dm]) expect(owner.noteFor(id)).toBeUndefined();
+    expect(await owner.say("unreplied")).not.toContain("hello");
+    expect(await owner.say("catch_up")).not.toContain("Pat");
+    expect(await owner.say("catch_up", { chat: PAT })).toContain(
+      "No chat on record",
+    );
+    expect(await owner.say("list_groups")).not.toContain(OPEN);
+    expect(await owner.say("status")).not.toContain(OPEN);
   }, 20000);
 
   test("an edit and a photo with a caption reach its session alone", async () => {
@@ -210,10 +220,12 @@ describe("sessions sharing one connection", () => {
           n.params.meta.chat_id === group &&
           String(n.params.meta.message_id).startsWith("cron-"),
       ).length;
+    // One may have fired while the test before had the holder tied to a group.
+    const before = [owner, plain, older].map((s) => crons(s, OPEN));
     await until(() => crons(owner, CLUB) > 0 && crons(holder, OPEN) > 0, 70000);
     await settle();
     expect(others().map((s) => crons(s, CLUB))).toEqual([0, 0, 0]);
-    expect([owner, plain, older].map((s) => crons(s, OPEN))).toEqual([0, 0, 0]);
+    expect([owner, plain, older].map((s) => crons(s, OPEN))).toEqual(before);
     expect(everyone().map((s) => crons(s, AWAY))).toEqual([0, 0, 0, 0]);
     expect(holder.stderr).toContain("cron skipped");
   }, 90000);
@@ -448,7 +460,7 @@ describe("sessions sharing one connection", () => {
       key: { remoteJid: PAT, fromMe: false, id: outside },
       message: { documentMessage: { fileName: "private.pdf", url: "x" } },
     });
-    await until(() => !!owner.noteFor(inside) && !!owner.noteFor(outside));
+    await until(() => !!owner.noteFor(inside) && !!holder.noteFor(outside));
     for (const [chat_id, message_id] of [
       [CLUB, outside],
       [PAT, inside],
@@ -550,7 +562,12 @@ describe("sessions sharing one connection", () => {
       });
     truncateSync(film, 5 * 1024 * 1024);
     await owner.say("reply", { chat_id: CLUB, text: "clip", files: [film] });
-    expect(wa.sent().filter((s) => s.content.media).at(-1)).toMatchObject({
+    expect(
+      wa
+        .sent()
+        .filter((s) => s.content.media)
+        .at(-1),
+    ).toMatchObject({
       content: { media: { kind: "video", streamed: false } },
     });
     truncateSync(film, 101 * 1024 * 1024);
@@ -585,7 +602,7 @@ describe("sessions sharing one connection", () => {
       key: inGroup(OPEN, elsewhere),
       message: { conversation: "not affected" },
     });
-    await until(() => everyone().every((s) => s.noteFor(elsewhere)));
+    await until(() => [owner, plain, older].every((s) => s.noteFor(elsewhere)));
     expect(!!holder.noteFor(during)).toBe(true);
     expect([owner, plain, older].filter((s) => s.noteFor(during))).toEqual([]);
 
@@ -679,9 +696,11 @@ describe("signals and waiting messages of a tied group", () => {
       message: { conversation: "one" },
     });
     await until(() => inClub().some((c) => c.read === id));
-    expect(inClub().filter((c) => c.presence).at(-1).presence).toBe(
-      "composing",
-    );
+    expect(
+      inClub()
+        .filter((c) => c.presence)
+        .at(-1).presence,
+    ).toBe("composing");
     const before = inClub().length;
     for (const [tool, args] of [
       ["set_presence", { chat_id: CLUB, state: "paused" }],
@@ -726,7 +745,9 @@ describe("signals and waiting messages of a tied group", () => {
     await until(() => !!owner.noteFor(next));
     const answer = await owner.say("reply", { chat_id: CLUB, text: "sure" });
     const waiting = () => wa.logged().filter((l) => !l.replied);
-    expect(waiting().map((l) => l.text)).toEqual(["[Voice message] SLOW words"]);
+    expect(waiting().map((l) => l.text)).toEqual([
+      "[Voice message] SLOW words",
+    ]);
     expect(answer).toContain("1 unreplied");
 
     expect(await owner.say("catch_up", { chat: CLUB })).toContain("SLOW words");
@@ -750,9 +771,7 @@ describe("signals and waiting messages of a tied group", () => {
           key: inGroup(group, id),
           message: { conversation: "hi" },
         });
-      await until(() =>
-        [holder, owner, stray].every((s) => s.noteFor(open)),
-      );
+      await until(() => [holder, stray].every((s) => s.noteFor(open)));
       await until(() => !!owner.noteFor(tied));
       await settle();
       expect(!!holder.noteFor(tied) || !!stray.noteFor(tied)).toBe(false);

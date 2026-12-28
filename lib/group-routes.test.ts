@@ -15,7 +15,10 @@ import {
   parseRoutes,
   routesInstruction,
   RouteView,
+  type Around,
+  CHAT_GRANT_MAX_MS,
   sessionId,
+  sessionKey,
   taskNames,
 } from "./group-routes";
 
@@ -133,7 +136,12 @@ describe("RouteView", () => {
     expect(v.heldFrom(G1, "S1")).not.toBeNull();
     expect(v.heldFrom(G2, "s2")).toBeNull();
     expect(v.heldFrom(DM, "s2")).toBeNull();
-    expect(v.holdsAnyFrom("s1")).toBe(false);
+    // Its own group and nothing else.
+    expect(v.heldFrom(G2, "s1")).not.toBeNull();
+    expect(v.heldFrom(DM, "s1")).not.toBeNull();
+    expect(v.isBlind("s1")).toBe(true);
+    expect(v.isBlind("s2")).toBe(false);
+    expect(v.holdsAnyFrom("s1")).toBe(true);
     expect(v.holdsAnyFrom("s2")).toBe(true);
   });
 
@@ -248,7 +256,7 @@ describe("GroupRoutes", () => {
     expect(routes.now().heldFrom(G1, "s2")).not.toBeNull();
     expect(routes.now().heldFrom(G2, "s2")).toBeNull();
     replace(file({ [G2]: route("s2") }));
-    expect(routes.now().heldFrom(G1, "s2")).toBeNull();
+    expect(routes.now().heldFrom(G1, "s3")).toBeNull();
     expect(routes.now().heldFrom(G2, "s1")).not.toBeNull();
   });
 
@@ -263,7 +271,7 @@ describe("GroupRoutes", () => {
     expect(said.length).toBe(1);
     replace(file({ [G1]: route("s1") }));
     expect(routes.now().heldFrom(G1, "s1")).toBeNull();
-    expect(routes.now().heldFrom(G2, "s1")).toBeNull();
+    expect(routes.now().heldFrom(G2, "s2")).toBeNull();
   });
 
   test("a second file that was never readable silences nothing while one is good", () => {
@@ -369,6 +377,161 @@ describe("GroupRoutes", () => {
   });
 });
 
+// Every chat has one owner: a default session is named beside a routes file.
+describe("one owner per chat", () => {
+  const LID = "777000111222@lid"; // the same person as DM
+  const DM2 = "15550003333@s.whatsapp.net";
+  const OWN = "15550001111@s.whatsapp.net";
+  const NOW = 1_800_000_000_000;
+  const HOUR = 60 * 60_000;
+  const grant = (session: unknown, extra: object = {}) => ({
+    session,
+    name: "Iris",
+    from: NOW - HOUR,
+    until: NOW + HOUR,
+    ...extra,
+  });
+  const around = (more: Partial<Around> = {}): Around => ({
+    defaultName: "nora",
+    defaults: new Set(["n1"]),
+    isHere: () => true,
+    keyOf: (id) => (id === LID ? DM : id),
+    isOwn: (id) => id === OWN,
+    now: NOW,
+    ...more,
+  });
+  const view = (
+    chats: object,
+    more: Partial<Around> = {},
+    routes: object = { [G1]: route("s1") },
+  ) => {
+    const read = parseRoutes(JSON.stringify({ version: 1, routes, chats }));
+    return new RouteView([read.routes], false, [read.chats], around(more));
+  };
+  const who = (v: RouteView, chat: string) =>
+    ["n1", "s1", "iris", "other", ""].filter((s) => !v.heldFrom(chat, s));
+
+  test("what nobody was given is the default session's alone", () => {
+    const v = view({});
+    for (const chat of [DM, LID, OWN, G2]) expect(who(v, chat)).toEqual(["n1"]);
+    expect(who(v, G1)).toEqual(["s1"]);
+    expect(["n1", "s1", "iris", ""].map((s) => v.isBlind(s))).toEqual([
+      false,
+      true,
+      true,
+      true,
+    ]);
+  });
+
+  test("the default session away: nobody's, and it is said who", () => {
+    const v = view({}, { defaults: new Set() });
+    expect(who(v, DM)).toEqual([]);
+    expect(v.heldFrom(DM, "iris")).toEqual({
+      by: { session: null, name: "nora", files: null },
+    });
+  });
+
+  test("a direct chat given for a time, under either id of the person", () => {
+    for (const [given, asked] of [
+      [DM, LID],
+      [LID, DM],
+    ] as const) {
+      const v = view({ [given]: grant("iris") });
+      expect(who(v, asked)).toEqual(["iris"]);
+      expect(who(v, DM2)).toEqual(["n1"]);
+    }
+  });
+
+  test("it goes back when its time or its session is over", () => {
+    const chats = { [DM]: grant("iris") };
+    expect(who(view(chats, { now: NOW + HOUR }), DM)).toEqual(["n1"]);
+    expect(who(view(chats, { now: NOW - HOUR - 1 }), DM)).toEqual(["n1"]);
+    expect(who(view(chats, { isHere: (s) => s !== "iris" }), DM)).toEqual([
+      "n1",
+    ]);
+  });
+
+  test("only what was said since it was given is shown", () => {
+    const v = view({ [DM]: grant("iris", { from: NOW - 1500 }) });
+    const at = (ms: number) => ({
+      chat_id: LID,
+      ts: new Date(ms).toISOString(),
+    });
+    expect(v.maySee(at(NOW - 60_000), "iris")).toBe(false);
+    // In the same second: WhatsApp's stamps are no finer.
+    expect(v.maySee(at(NOW - 2000), "iris")).toBe(true);
+    expect(v.maySee(at(NOW), "iris")).toBe(true);
+    expect(v.maySee(at(NOW), "n1")).toBe(false);
+    expect(v.maySee({ chat_id: LID, ts: "nonsense" }, "iris")).toBe(false);
+  });
+
+  test("given to two sessions, neither has it", () => {
+    const both = { [DM]: grant("iris"), [LID]: grant("other") };
+    expect(who(view(both), DM)).toEqual(["n1"]);
+  });
+
+  test("the owner's own chat and a group are never given this way", () => {
+    expect(who(view({ [OWN]: grant("iris") }), OWN)).toEqual(["n1"]);
+    const read = parseRoutes(
+      JSON.stringify({
+        version: 1,
+        routes: {},
+        chats: { [G2]: grant("iris") },
+      }),
+    );
+    expect(read.chats.size).toBe(0);
+    expect(read.problems.length).toBe(1);
+  });
+
+  test("an entry without an end, too long, or without a session gives nothing", () => {
+    for (const bad of [
+      grant("iris", { until: undefined }),
+      grant("iris", { until: null }),
+      grant("iris", { from: undefined }),
+      grant("iris", { until: NOW - HOUR }),
+      grant("iris", { from: NOW, until: NOW + CHAT_GRANT_MAX_MS + 1 }),
+      grant("iris", { until: "2030" }),
+      grant(""),
+      grant(null),
+      null,
+      "iris",
+    ])
+      expect(who(view({ [DM]: bad }), DM)).toEqual(["n1"]);
+    expect(
+      parseRoutes(JSON.stringify({ version: 1, routes: {}, chats: [] }))
+        .problems.length,
+    ).toBe(1);
+  });
+
+  test("with no default session named, only the given chat changes", () => {
+    const v = view(
+      { [DM]: grant("iris") },
+      { defaultName: null, defaults: new Set() },
+    );
+    expect(who(v, DM)).toEqual(["iris"]);
+    expect(who(v, DM2)).toEqual(["n1", "iris", "other", ""]);
+    expect(v.isBlind("iris")).toBe(false);
+  });
+
+  test("a default session is not enough without a routes file", () => {
+    const v = new RouteView([], false, [], around());
+    expect(who(v, DM)).toEqual(["n1", "s1", "iris", "other", ""]);
+    expect(v.oneOwner).toBe(false);
+  });
+
+  test("the default session may have a group of its own and keeps the rest", () => {
+    const v = view({}, {}, { [G1]: route("n1") });
+    expect(who(v, G1)).toEqual(["n1"]);
+    expect(who(v, DM)).toEqual(["n1"]);
+  });
+
+  test("sessionKey is the id, else the name, else nobody", () => {
+    expect(sessionKey("s1", "nora")).toBe("s1");
+    expect(sessionKey("", "nora")).toBe("name:nora");
+    expect(sessionKey("", "")).toBe("");
+  });
+});
+
 describe("what a session is told", () => {
   test("whose it is and how many wait, and nothing else", () => {
     const v = new RouteView([
@@ -384,7 +547,8 @@ describe("what a session is told", () => {
   });
 
   test("the instructions name no group, because the routes change", () => {
-    expect(routesInstruction()).not.toContain("@g.us");
+    for (const kind of [null, true, false])
+      expect(routesInstruction(kind)).not.toMatch(/@g\.us|@s\./);
   });
 
   test("sessionId trims, and is empty without the variable", () => {

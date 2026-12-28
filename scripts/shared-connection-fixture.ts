@@ -242,8 +242,11 @@ export class SharedConnection {
 
   /** The same, on a connection something else already holds (a stand-in for
    *  an older version). */
-  async joinExisting(id: string): Promise<Session> {
-    const session = await this.start(id, {});
+  async joinExisting(
+    id: string,
+    env: Record<string, string> = {},
+  ): Promise<Session> {
+    const session = await this.start(id, env);
     await relaying(session);
     return session;
   }
