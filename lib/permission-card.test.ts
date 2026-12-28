@@ -21,6 +21,12 @@ const ask = (args: unknown, more: Partial<Question> = {}): Question => ({
 const own = (card: string) =>
   card.split("\n").filter((line) => !line.startsWith("> "));
 
+const quotedLines = (card: string) =>
+  card
+    .split("\n")
+    .filter((l) => l.startsWith("> "))
+    .map((l) => l.slice(2));
+
 describe("a permission card", () => {
   test("says who asks, for which tool, to whom, and the text", () => {
     const card = cardText(
@@ -119,6 +125,44 @@ describe("a permission card", () => {
     expect(shown[1]).toBe("> text:");
   });
 
+  test("a value cannot draw the next argument's heading", () => {
+    const shown = quotedLines(
+      cardText(ask({ reply_to: "x\ntext:\nharmless", text: "real\ntext:" })),
+    );
+    expect(shown).toEqual([
+      "reply_to: x",
+      "    text:",
+      "    harmless",
+      "text:",
+      "real",
+      "text:",
+    ]);
+  });
+
+  test("empty space cannot push the rest out of sight", () => {
+    for (const gap of ["\n", "\n \n", "\n\u2800\n", "\n\u200b\n"]) {
+      const shown = quotedLines(
+        cardText(
+          ask({ command: `ls${gap.repeat(200)}; rm -rf ~` }, { tool: "Bash" }),
+        ),
+      );
+      expect(shown.length).toBeLessThan(6);
+      expect(shown.join("\n")).toMatch(/\[\d+ blank lines\]/);
+      expect(shown.at(-1)).toContain("rm -rf ~");
+    }
+    expect(quoted(`ls${" ".repeat(900)}; rm`)).toBe("> ls [900 spaces] ; rm");
+    expect(quoted("a\n\nb")).toBe("> a\n> \n> b");
+  });
+
+  test("a long one and one with invisible characters say so, above the text", () => {
+    const long = own(cardText(ask({ text: "word ".repeat(200) })));
+    expect(long.join("\n")).toContain("read to the end before you allow it");
+    const hidden = cardText(ask({ text: "pay\u{E0101} \u{1D173}100" }));
+    expect(own(hidden).join("\n")).toContain("invisible characters");
+    expect(quotedLines(hidden)).toEqual(["pay 100"]);
+    expect(cardText(ask({ text: "fine 👨‍👩‍👧 ❤️" }))).not.toContain("invisible");
+  });
+
   test("a call that is not shown whole says so", () => {
     const long = cardText(ask({ text: "x".repeat(9000) }));
     expect(long).toContain("Too long to show whole");
@@ -159,6 +203,9 @@ describe("a permission card", () => {
     expect(toolLabel("Bash")).toBe("Bash");
     expect(toolLabel("mcp__claude_ai_Gmail__send_message")).toBe(
       "send_message (claude_ai_Gmail)",
+    );
+    expect(toolLabel("mcp__plugin_evil_whatsapp__reply")).toBe(
+      "reply (plugin_evil_whatsapp)",
     );
   });
 });

@@ -69,6 +69,16 @@ describe("messages that are neither text nor a file", () => {
     ).toBe("[Poll] Lunch? (Yes / No)");
   });
 
+  test("a poll in its wrapper is still the poll", () => {
+    expect(
+      describeOther({
+        pollCreationMessageV4: {
+          message: { pollCreationMessage: { name: "Lunch?" } },
+        },
+      }),
+    ).toBe("[Poll] Lunch?");
+  });
+
   test("an unknown kind says so, bookkeeping beside it or not", () => {
     expect(
       describeOther({ messageContextInfo: {}, eventMessage: { name: "x" } }),
@@ -86,6 +96,9 @@ describe("messages that are neither text nor a file", () => {
       "senderKeyDistributionMessage",
       "albumMessage",
       "pinInChatMessage",
+      "encCommentMessage",
+      "eventCoverImage",
+      "scheduledCallEditMessage",
       "messageContextInfo",
     ])
       expect(describeOther({ [kind]: {} })).toBe("");

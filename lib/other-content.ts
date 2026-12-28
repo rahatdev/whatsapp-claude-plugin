@@ -26,6 +26,9 @@ const NOT_CONTENT = new Set([
   "keepInChatMessage",
   "pinInChatMessage",
   "encEventResponseMessage",
+  "encCommentMessage",
+  "eventCoverImage",
+  "scheduledCallEditMessage",
   "secretEncryptedMessage",
   "albumMessage",
   "expectedImageCount",
@@ -45,6 +48,7 @@ const NOT_CONTENT = new Set([
 // Kinds whose own name says nothing.
 const NAMES: Record<string, string> = {
   ptvMessage: "video note",
+  callLogMesssage: "call",
   lottieStickerMessage: "animated sticker",
   placeholderMessage: "one WhatsApp shows only on the phone",
 };
@@ -104,6 +108,8 @@ export function describeOther(
     (k) => /^pollCreationMessage(V\d+)?$/.test(k) && message[k],
   );
   if (poll) {
+    // One version wraps the poll in a message of its own.
+    if (message[poll].message) return describeOther(message[poll].message);
     const { name, options } = message[poll];
     const choices = (Array.isArray(options) ? options : [])
       .slice(0, 20)

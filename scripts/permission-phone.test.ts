@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   appendFileSync,
+  utimesSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
@@ -160,8 +161,10 @@ describe("a permission question reaches the owner's phone", () => {
     );
     expect(card.content.text).toContain("> Is Tuesday free? aaaaa");
     // The primary writes the log, so it says what became of everybody's.
-    expect(readFileSync(join(wa.dir, "diag.log"), "utf8")).toMatch(
-      /permission_request aaaaa sent to/,
+    await until(() =>
+      /permission_request aaaaa sent to/.test(
+        readFileSync(join(wa.dir, "diag.log"), "utf8"),
+      ),
     );
   }, 20000);
 
@@ -333,6 +336,9 @@ describe("a permission question reaches the owner's phone", () => {
       is_error: true,
       content: "The user doesn't want to proceed with this tool use.",
     };
+    // After /clear: this session's own transcript has gone quiet.
+    const quiet = (Date.now() - 10 * 60_000) / 1000;
+    utimesSync(transcript, quiet, quiet);
     ask(nora, "ttttt", input, "Bash");
     await cardOf("ttttt");
     writeFileSync(
@@ -368,6 +374,39 @@ describe("a permission question reaches the owner's phone", () => {
     );
     await until(() => edits("ttttt").length === 1);
     expect(edits("ttttt")[0].content.text).toStartWith("☑️ *Already denied*");
+  }, 20000);
+
+  test("two calls alike: neither one's answer is taken for the other's", async () => {
+    const input = { command: "make test" };
+    called("toolu_x1", input, "Bash");
+    called("toolu_x2", input, "Bash");
+    ask(nora, "uuuuu", input, "Bash");
+    await cardOf("uuuuu");
+    write("user", {
+      type: "tool_result",
+      tool_use_id: "toolu_x1",
+      content: "ok",
+    });
+    // The second is asked as the first is over: it has to reach the phone.
+    ask(nora, "vvvvv", input, "Bash");
+    await cardOf("vvvvv");
+    expect(edits("vvvvv")).toEqual([]);
+    await says("yes vvvvv");
+    await until(() => answers(nora, "vvvvv").length > 0);
+    await says("no uuuuu");
+    await until(() => answers(nora, "uuuuu").length > 0);
+  }, 20000);
+
+  test("a reply like the one asked about, but with another file, does not answer it", async () => {
+    const call = { chat_id: PAT, text: "Here it is", files: ["/b.pdf"] };
+    ask(coach, "wwwww", call);
+    await coach.say("reply", { ...call, files: ["/a.pdf"] });
+    await cardOf("wwwww");
+    await coach.say("reply", { ...call, files: ["/a.pdf"] });
+    await settle();
+    expect(edits("wwwww")).toEqual([]);
+    await says("no wwwww");
+    await until(() => answers(coach, "wwwww").length > 0);
   }, 20000);
 
   test("a no that came after a yes on the Mac: the card does not claim it counted", async () => {
@@ -491,6 +530,8 @@ describe("a permission question reaches the owner's phone", () => {
   test("the connection moves to another session: the card already sent still answers", async () => {
     ask(nora, "mmmmm");
     const card = await cardOf("mmmmm");
+    ask(holder, "yyyyy", { command: "ls" }, "Bash"); // the holder's own
+    await cardOf("yyyyy");
     const input = { chat_id: CLINIC, text: "Denied meanwhile" };
     called("toolu_s", input);
     ask(nora, "sssss", input);
@@ -514,15 +555,18 @@ describe("a permission question reaches the owner's phone", () => {
     }
     await wa.movedTo(next!);
     holder = next!;
-    await pause(3500); // the other one comes back within a retry
+    // At once: the session that asked may not be back yet. It gets it then.
     await reacts(card.id, "👍");
     await until(() => answers(nora, "mmmmm").length > 0);
     expect(answers(nora, "mmmmm")).toEqual(["allow"]);
     expect(cards("mmmmm")).toHaveLength(1);
+    // What the session that went away had asked itself is over, and says so.
+    await until(() => edits("yyyyy").length > 0, 25000);
+    expect(edits("yyyyy")[0].content.text).toContain("closed or restarted");
     // Answered on the Mac while nobody held the connection: told afterwards.
     await until(() => edits("sssss").length > 0);
     expect(edits("sssss")[0].content.text).toStartWith("☑️ *Already denied*");
-  }, 60000);
+  }, 90000);
 });
 
 describe("the owner writes to a session that stands still", () => {

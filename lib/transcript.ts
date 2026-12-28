@@ -81,53 +81,69 @@ function outcomeOf(block: { is_error?: unknown; content?: unknown }): Outcome {
     : "over";
 }
 
-// Claude Code folds white space, neutralizes odd characters, masks secrets and
-// leaves out the middle of long values, so only letters and digits are
-// compared, and only of values shown whole.
-const letters = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, "");
-const CHANGED = /code points elided|\[REDACTED\]|\(value unserializable\)|…/;
+// What Claude Code changes in a preview: it folds white space, takes out
+// invisible characters, masks secrets, and leaves out the middle of a long
+// value. Everything else has to be the same to the letter: `rm -rf ./x` is not
+// `rm -rf /x`. A change not known here makes two calls differ, and then the
+// question just stays open.
+const plain = (s: string) =>
+  s
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+const GAP = /⋯ [\d,]+ code points elided ⋯|\[REDACTED\]/;
+const asText = (v: unknown): string =>
+  typeof v === "string" ? v : (JSON.stringify(v) ?? "");
+
+function sameValue(shown: unknown, real: unknown): boolean {
+  const a = plain(asText(shown));
+  const b = plain(asText(real));
+  const parts = a.split(GAP).map((part) => part.trim());
+  if (parts.length === 1) return a === b;
+  // Shown in parts: each has to be there, in order, first and last in place.
+  if (!b.startsWith(parts[0]!) || !b.endsWith(parts.at(-1)!)) return false;
+  let from = 0;
+  for (const part of parts) {
+    const i = b.indexOf(part, from);
+    if (i < 0) return false;
+    from = i + part.length;
+  }
+  return true;
+}
 
 /** Whether `input` is the call a request's preview shows. An unreadable
  *  preview matches nothing. */
-export function sameCall(
-  preview: string,
-  input: Record<string, unknown>,
-): boolean {
+export function sameCall(preview: string, input: unknown): boolean {
   const shown = previewArgs(preview);
-  if (!shown) return false;
+  if (!shown || typeof input !== "object" || input === null) return false;
+  const real = input as Record<string, unknown>;
   const names = Object.keys(shown);
-  if (Object.keys(input).some((name) => !names.includes(name))) return false;
-  return names.every((name) => {
-    if (!(name in input)) return false;
-    const a = shown[name];
-    const b = input[name];
-    if (typeof a !== "string" || typeof b !== "string") return true;
-    if (CHANGED.test(a)) return true;
-    return letters(a) === letters(b);
-  });
+  return (
+    Object.keys(real).every((name) => names.includes(name)) &&
+    names.every((name) => name in real && sameValue(shown[name], real[name]))
+  );
 }
 
-/** The call a request is about: the newest one that fits and has no result yet
- *  (an older one was cut off with its session, and will never have one), else
- *  one answered since the request came (a hook is that quick).
- *  `taken` holds the calls other open questions are about. */
+/** The call a request is about: the one that fits and has no result yet, else
+ *  the one answered as the request came in (a hook is that quick). "unclear"
+ *  when more than one fits, because taking the wrong one would call an open
+ *  question answered. */
 export function findCall(
   text: string,
   request: { tool: string; preview: string; at: number },
-  taken: ReadonlySet<string>,
-): { id: string; outcome?: Outcome } | null {
+): { id: string; outcome?: Outcome } | "unclear" | null {
   const { calls, results } = readTranscript(text);
   const fits = calls.filter(
-    (c) =>
-      c.name === request.tool &&
-      !taken.has(c.id) &&
-      sameCall(request.preview, c.input),
+    (c) => c.name === request.tool && sameCall(request.preview, c.input),
   );
-  const open = fits.findLast((c) => !results.has(c.id));
-  if (open) return { id: open.id };
+  const open = fits.filter((c) => !results.has(c.id));
+  if (open.length > 1) return "unclear";
+  if (open.length === 1) return { id: open[0]!.id };
   // A second of slack: the answer can be stamped before the question was read.
-  const just = fits.findLast((c) => results.get(c.id)!.ts >= request.at - 1000);
-  return just ? { id: just.id, outcome: results.get(just.id)!.outcome } : null;
+  const result = fits.length === 1 ? results.get(fits[0]!.id)! : null;
+  return result && result.ts >= request.at - 1000
+    ? { id: result.id, outcome: result.outcome }
+    : null;
 }
 
 // Claude's own questions. Claude Code never passes these on to a channel, and

@@ -138,6 +138,7 @@ import {
   cardText,
   closedText,
   oneLine as cardLine,
+  previewArgs,
   quoted,
   type Question,
 } from "./lib/permission-card";
@@ -254,6 +255,9 @@ const TASKS_FILE = join(STATE_DIR, "tasks.md");
 // HASHED chat_id -> when a waiting line of that chat was pruned. Hashed
 // because this record deliberately outlives the log lines it describes, and a
 // raw jid is a phone number (see agedOutKey). A timestamp and nothing else.
+// The cards of questions that are open, for the next holder of the connection
+// (see leftCards). Ids and which session asked for which tool; no message text.
+const OPEN_CARDS_FILE = join(STATE_DIR, ".permission-cards.json");
 const AGED_OUT_FILE = join(STATE_DIR, ".aged-out-chats.json");
 const LOCK_FILE = join(STATE_DIR, ".server.lock");
 const IPC_TOKEN_FILE = join(STATE_DIR, ".ipc-token");
@@ -848,6 +852,11 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
           tellHeld(socket, msg.session, msg.question);
         continue;
       }
+      if (msg.type === "took") {
+        const entry = desk.from(socket, String(msg.id));
+        if (entry?.answer) answerArrived(entry, entry.answer);
+        continue;
+      }
       // A secondary is never expected to send `notify` (that's primary ->
       // secondary only, via handOut), `routes` or a second `hello`.
       logDiag(
@@ -1379,8 +1388,10 @@ function connectToPrimary(
           continue;
         }
         if (msg.type === "verdict") {
-          if (msg.behavior === "allow" || msg.behavior === "deny")
+          if (msg.behavior === "allow" || msg.behavior === "deny") {
             passVerdict(String(msg.id), msg.behavior);
+            s.write(encode({ type: "took", id: msg.id }));
+          }
           continue;
         }
         if (msg.type !== "result") continue;
@@ -1594,6 +1605,7 @@ async function becomePrimary(): Promise<void> {
   if (groupRoutes.now().unreadable)
     for (const m of getUnreplied())
       if (m.chat_id.endsWith("@g.us")) handedToNobody.add(m.id);
+  loadOpenCards();
   // This session's own questions are now its own to send.
   passOnAll();
   await startIpcListener();
@@ -3877,13 +3889,107 @@ function takeQuestion(
 ): void {
   const target = permissionTarget(loadAccess());
   const known = asCards(cards).filter(
-    (c) => wasSentByServer(c.id) && !!target && isAllowedJid(c.chat, [target]),
+    (c) =>
+      wasSentByServer(c.id) &&
+      !!target &&
+      isAllowedJid(c.chat, [target]) &&
+      // It says that the question is over, and here it is again: a new one.
+      !desk.closedByCard(c.id),
   );
   const entry = desk.add(origin, name, q, known, (o) => o?.destroyed === true);
   logDiag(
     `${LOG_PREFIX}: permission_request ${q.id} from ${origin ? "another session" : "this session"} ("${cardLine(q.session)}", ${cardLine(q.tool)})${known.length ? ", card already sent" : ""}\n`,
   );
-  if (entry.cards.length === 0) void sendCard(entry);
+  if (!hasCard(entry)) void sendCard(entry);
+  // Answered while this server did not know the card yet.
+  for (const card of entry.cards) {
+    const left = leftCards.get(card.id);
+    if (!left) continue;
+    leftCards.delete(card.id);
+    if (left.answer) answerQuestion(entry, left.answer, card.chat);
+  }
+  saveOpenCards();
+}
+
+/** Whether a message carries a question, open or over, of this holder or the
+ *  one before. No session may react to it or rewrite it. */
+const isCard = (messageId: string): boolean =>
+  desk.isCard(messageId) || leftCards.has(messageId);
+
+/** Whether the owner's chat, as it is now, has a card for this question. */
+function hasCard(entry: Open<Origin>): boolean {
+  const target = permissionTarget(loadAccess());
+  return !!target && entry.cards.some((c) => isAllowedJid(c.chat, [target]));
+}
+
+// Cards the holder before this one left on the phone. The sessions that asked
+// come back within a few seconds and claim theirs; until then an answer to one
+// is kept for it. What nobody claims was the old holder's own, or a session's
+// that is gone too: that card says so then, instead of keeping dead buttons.
+type LeftCard = Card & {
+  at: number;
+  q: Pick<Question, "id" | "session" | "tool">;
+  answer?: "allow" | "deny";
+};
+const leftCards = new Map<string, LeftCard>();
+let leftCardsUntil = 0;
+
+function loadOpenCards(): void {
+  leftCardsUntil = Date.now() + ASKER_RETURN_MS;
+  try {
+    const all: unknown = JSON.parse(readFileSync(OPEN_CARDS_FILE, "utf8"));
+    if (!Array.isArray(all)) return;
+    for (const c of all) {
+      const card = asCards([c])[0];
+      const q = isRecord(c) && isRecord(c.q) ? c.q : null;
+      if (!card || !q || !wasSentByServer(card.id)) continue;
+      leftCards.set(card.id, {
+        ...card,
+        q: {
+          id: String(q.id),
+          session: String(q.session),
+          tool: String(q.tool),
+        },
+      });
+    }
+  } catch {} // none yet, or unreadable: then nothing is claimed either
+}
+
+function saveOpenCards(): void {
+  if (STATIC) return;
+  const all = [
+    ...desk.all().flatMap(({ q, cards }) => cards.map((c) => ({ ...c, q }))),
+    ...leftCards.values(),
+  ].map(({ id, chat, at, q }) => ({
+    id,
+    chat,
+    at,
+    q: { id: q.id, session: q.session, tool: q.tool },
+  }));
+  try {
+    const tmp = `${OPEN_CARDS_FILE}.tmp`;
+    writeFileSync(tmp, JSON.stringify(all), { mode: 0o600 });
+    renameSync(tmp, OPEN_CARDS_FILE);
+  } catch (e) {
+    logDiag(`${LOG_PREFIX}: open permission cards not saved: ${e}\n`);
+  }
+}
+
+function closeLeftCards(): void {
+  if (leftCards.size === 0 || Date.now() < leftCardsUntil || !linkOpen) return;
+  const left = [...leftCards.values()];
+  leftCards.clear();
+  for (const { q, answer, ...card } of left) {
+    const entry = desk.add(null, "", { ...q, description: "", preview: "" }, [
+      card,
+    ]);
+    questionOver(
+      entry,
+      answer
+        ? "⚪ *Over*: that session closed before your answer reached it"
+        : "⚪ *Over*: that session closed or restarted",
+    );
+  }
 }
 
 /** Who a call would write to: the name the owner knows and the number, or the
@@ -3893,7 +3999,11 @@ async function recipient(q: Question): Promise<string | undefined> {
   if (!chat) return undefined;
   if (chat.endsWith("@g.us")) {
     const name = await resolveGroupName(chat);
-    return name === chat ? `a group (${chat})` : `the group "${name}"`;
+    // Any admin can give a group another one's name; its id stays its own.
+    const id = chat.split("@")[0]!;
+    return name === chat
+      ? `a group (${id})`
+      : `the group "${name}" (…${id.slice(-6)})`;
   }
   if (isOwnSelfChat(chat)) return "you";
   const phone = resolveToPhone(jidNormalizedUser(chat));
@@ -3940,7 +4050,9 @@ async function sendCard(entry: Open<Origin>, lead?: string): Promise<void> {
       // No expiry: Claude Code waits on a question for as long as it takes.
       const card = { id: sent.key.id, chat, at: Date.now() };
       entry.cards.push(card);
-      entry.origin?.write(encode({ type: "card", id: entry.q.id, card }));
+      if (!entry.origin?.destroyed)
+        entry.origin?.write(encode({ type: "card", id: entry.q.id, card }));
+      saveOpenCards();
       logDiag(
         `${LOG_PREFIX}: permission_request ${entry.q.id} sent to ${maskJid(chat)}\n`,
       );
@@ -3957,8 +4069,8 @@ async function sendCard(entry: Open<Origin>, lead?: string): Promise<void> {
 }
 
 function sendWaitingCards(): void {
-  for (const entry of desk.all())
-    if (entry.cards.length === 0) void sendCard(entry);
+  closeLeftCards();
+  for (const entry of desk.all()) if (!hasCard(entry)) void sendCard(entry);
 }
 
 const at = (ms: number) =>
@@ -3988,7 +4100,7 @@ function remindOwner(chatId: string): void {
       entry.name !== SELF_CHAT_HANDLER
     )
       continue;
-    const last = entry.cards.at(-1)?.at;
+    const last = hasCard(entry) ? entry.cards.at(-1)?.at : undefined;
     if (last !== undefined) {
       if (Date.now() - last < REMIND_AFTER_MS) continue;
       if (Date.now() - entry.remindedAt < REMIND_AGAIN_MS) continue;
@@ -4031,29 +4143,31 @@ async function redraw(
   news = true,
 ): Promise<void> {
   const target = permissionTarget(loadAccess());
-  for (const card of cards) {
+  const text = closedText(entry.q, how, entry.to);
+  const update = async (card: Card, edit: boolean) => {
     // Nothing more goes to a chat that is no longer the owner's.
     if (!sock || !target || !isAllowedJid(card.chat, [target])) return;
     const key = { remoteJid: card.chat, fromMe: true, id: card.id };
-    const text = closedText(entry.q, how, entry.to);
-    const editable =
-      !(sock instanceof CloudApiSocket) &&
-      Date.now() - card.at < EDIT_WINDOW_MS;
-    if (!editable && !news) continue;
-    await sendTracked(
-      card.chat,
-      editable ? { text, edit: key } : { text },
-    ).catch((e) =>
-      logDiag(
-        `${LOG_PREFIX}: permission card ${entry.q.id} not updated: ${e}\n`,
-      ),
+    await sendTracked(card.chat, edit ? { text, edit: key } : { text }).catch(
+      (e) =>
+        logDiag(
+          `${LOG_PREFIX}: permission card ${entry.q.id} not updated: ${e}\n`,
+        ),
     );
-    if (!editable) return; // said once is enough
-  }
+  };
+  const editable = cards.filter(
+    (card) =>
+      !(sock instanceof CloudApiSocket) &&
+      Date.now() - card.at < EDIT_WINDOW_MS,
+  );
+  for (const card of editable) await update(card, true);
+  if (editable.length === 0 && news && cards.length > 0)
+    await update(cards.at(-1)!, false);
 }
 
 function questionOver(entry: Open<Origin>, how: string, news = true): void {
   desk.close(entry, how);
+  saveOpenCards();
   logDiag(`${LOG_PREFIX}: permission ${entry.q.id}: ${how}\n`);
   void redraw(entry.cards, entry, how, news);
 }
@@ -4099,21 +4213,45 @@ function mayAnswer(chatId: string, cards: readonly Card[]): boolean {
   );
 }
 
-/** The owner answered. Goes to the session that asked and nowhere else. */
+// How long a session has to confirm that an answer arrived. Same machine, so
+// this is only ever used up by one that is on its way out.
+const TOOK_MS = 5000;
+
+/** The owner answered. Goes to the session that asked and nowhere else. The
+ *  card says so only once that session has it: a line that is just going down
+ *  would swallow it, with "Allowed" on the phone and the question still open. */
 function answerQuestion(
   entry: Open<Origin>,
   behavior: "allow" | "deny",
   chatId: string,
 ): boolean {
-  if (entry.origin === null) passVerdict(entry.q.id, behavior);
-  else if (entry.origin.destroyed) {
+  if (entry.answer) return true; // the first answer counts
+  const { origin } = entry;
+  if (origin === null) {
+    passVerdict(entry.q.id, behavior);
+    answerArrived(entry, behavior);
+    return true;
+  }
+  const lost = () => {
+    entry.answer = undefined;
     say(
       chatId,
       `*${cardLine(entry.q.session, 60)}* is out of reach for a moment, so nothing was passed on. Answer again in half a minute, or on the Mac.`,
     );
+  };
+  if (origin.destroyed) {
+    lost();
     return false;
-  } else
-    entry.origin.write(encode({ type: "verdict", id: entry.q.id, behavior }));
+  }
+  entry.answer = behavior;
+  origin.write(encode({ type: "verdict", id: entry.q.id, behavior }));
+  setTimeout(() => {
+    if (desk.isOpen(entry) && entry.answer) lost();
+  }, TOOK_MS).unref();
+  return true;
+}
+
+function answerArrived(entry: Open<Origin>, behavior: "allow" | "deny"): void {
   questionOver(
     entry,
     behavior === "allow"
@@ -4121,7 +4259,6 @@ function answerQuestion(
       : "❌ *Denied* from this chat",
     false,
   );
-  return true;
 }
 
 function say(chatId: string, text: string): void {
@@ -4142,6 +4279,9 @@ type Asked = Question & {
   /** The call it is about, once found in the transcript. */
   callId?: string;
   file?: string;
+  /** More than one call fits, or its preview cannot be read: the transcript
+   *  says nothing certain about this one. */
+  unclear?: boolean;
   /** What became of it, when no terminal held the connection to be told. */
   outcome?: Outcome;
   /** How far each transcript has been read: up to its last whole line. */
@@ -4192,7 +4332,8 @@ function passVerdict(id: string, behavior: "allow" | "deny"): void {
   const q = asked.get(id);
   if (!q || q.outcome) return;
   asked.delete(id);
-  verdicts.set(id, { q, allow: behavior === "allow", at: Date.now() });
+  if (q.callId)
+    verdicts.set(id, { q, allow: behavior === "allow", at: Date.now() });
   void mcp
     .notification({
       method: "notifications/claude/channel/permission",
@@ -4247,21 +4388,38 @@ function ownTranscript(): string | null {
 // unique, so a transcript that has one of them is this session's.
 const ownCalls: string[] = [];
 
+const modified = (file: string): number => {
+  try {
+    return statSync(file).mtimeMs;
+  } catch {
+    return 0;
+  }
+};
+
+// Whether a transcript is this session's, and what it looked like when that
+// was found to be unknown: it is not read again until something changed.
+const isOurs = new Map<string, true | string>();
+function holdsOwnCall(file: string): boolean {
+  const known = isOurs.get(file);
+  if (known === true) return true;
+  const state = `${modified(file)}/${ownCalls.at(-1)}`;
+  if (known === state) return false;
+  const { text } = readLinesFrom(file, 0);
+  const ours = ownCalls.some((id) => text.includes(id));
+  isOurs.set(file, ours || state);
+  return ours;
+}
+
 /** Where this session's call may be written: its own transcript and its
  *  subagents'. After /clear it writes to a new one, whose name nothing here is
- *  told: then the folder's other recent ones, but only one that holds a call
- *  this server received. Another session in that folder may be asking the very
- *  same thing, and its answer must not close this question. */
+ *  told: once its own has gone quiet, the folder's other recent ones count,
+ *  but only one that holds a call this server received. Another session in
+ *  that folder may be asking the very same thing, and its answer must not
+ *  close this question. */
 function transcripts(since: number): string[] {
   const own = ownTranscript();
   if (!own) return [];
-  const recent = (file: string) => {
-    try {
-      return statSync(file).mtimeMs >= since - 60_000;
-    } catch {
-      return false;
-    }
-  };
+  const recent = (file: string) => modified(file) >= since - 60_000;
   const inside = (dir: string, deep: boolean) => {
     try {
       return readdirSync(dir, { recursive: deep })
@@ -4271,15 +4429,11 @@ function transcripts(since: number): string[] {
       return [];
     }
   };
+  if (!recent(own) && ownCalls.length > 0)
+    return [own, ...inside(transcriptDir, false).filter(holdsOwnCall)];
   return [
     own,
     ...inside(join(transcriptDir, CLAUDE_SESSION, "subagents"), true),
-    ...(ownCalls.length > 0 ? inside(transcriptDir, false) : []).filter(
-      (file) => {
-        const { text } = readLinesFrom(file, 0);
-        return ownCalls.some((id) => text.includes(id));
-      },
-    ),
   ];
 }
 
@@ -4313,17 +4467,19 @@ function readLinesFrom(
  *  2.1.358), so this goes on looking for as long as it is asked, at what is
  *  new. */
 function readOutcome(q: Asked): Outcome | undefined {
+  if (q.unclear) return undefined;
   for (const file of q.file ? [q.file] : transcripts(q.at)) {
     const { text, end } = readLinesFrom(file, q.read.get(file) ?? 0);
     q.read.set(file, end);
     if (!text) continue;
     if (q.callId !== undefined)
       return readTranscript(text).results.get(q.callId)?.outcome;
-    const taken = new Set(
-      [...asked.values()].flatMap((o) => (o.callId ? [o.callId] : [])),
-    );
-    const call = findCall(text, q, taken);
+    const call = findCall(text, q);
     if (!call) continue;
+    if (call === "unclear") {
+      q.unclear = true;
+      return undefined;
+    }
     q.callId = call.id;
     q.file = file;
     return call.outcome;
@@ -4332,14 +4488,26 @@ function readOutcome(q: Asked): Outcome | undefined {
 }
 
 function look(q: Asked): void {
-  const outcome = q.outcome ? undefined : readOutcome(q);
-  if (outcome) settle(q, outcome);
+  // The format is not ours: whatever is wrong with it, the question goes on.
+  try {
+    const outcome = q.outcome ? undefined : readOutcome(q);
+    if (outcome) settle(q, outcome);
+  } catch (e) {
+    q.unclear = true;
+    logDiag(`${LOG_PREFIX}: transcript of ${q.id} not understood: ${e}\n`);
+  }
 }
 
 setInterval(() => {
   for (const q of [...asked.values()]) look(q);
   for (const [id, { q, allow, at }] of verdicts) {
-    const outcome = readOutcome(q);
+    let outcome: Outcome | undefined;
+    try {
+      outcome = readOutcome(q);
+    } catch {
+      verdicts.delete(id);
+      continue;
+    }
     if (!outcome && Date.now() - at < VERDICT_WATCH_MS) continue;
     verdicts.delete(id);
     // "over" is a call that ran and failed, or one Claude Code cut off: only
@@ -4361,11 +4529,12 @@ function rememberCall(callId: unknown): void {
 function callArrived(name: string, args: unknown, callId: unknown): void {
   for (const q of asked.values()) {
     if (q.outcome) continue;
-    const same = q.callId
-      ? q.callId === callId
-      : (q.tool === name || q.tool.endsWith(`__${name}`)) &&
-        sameCall(q.preview, (args ?? {}) as Record<string, unknown>);
-    if (same) return settle(q, "allowed");
+    const same =
+      q.callId && callId
+        ? q.callId === callId
+        : (q.tool === name || q.tool.endsWith(`__${name}`)) &&
+          sameCall(q.preview, (args ?? {}) as Record<string, unknown>);
+    if (same && q.passedOn) return settle(q, "allowed");
   }
 }
 
@@ -4420,6 +4589,16 @@ function tryClaimPermissionReply(
     .filter((e) => mayAnswer(chatId, e.cards))
     .filter((e) => !backlog || typedAt >= e.cards[0]!.at - 5000);
   if (open.length === 0) {
+    const left = [...leftCards.values()].filter(
+      (c) =>
+        c.q.id === reply.requestId &&
+        mayAnswer(chatId, [c]) &&
+        (!backlog || typedAt >= c.at - 5000),
+    );
+    if (left.length === 1) {
+      left[0]!.answer ??= reply.behavior;
+      return true;
+    }
     const over = desk.closedById(reply.requestId);
     if (backlog || !over || !mayAnswer(chatId, over.cards)) return false;
     say(chatId, `Nothing changed. That question was over: ${over.how}`);
@@ -4466,6 +4645,7 @@ mcp.setNotificationHandler(
       passedOn: false,
       cards: [],
       read: new Map(),
+      unclear: previewArgs(input_preview) === null,
     };
     asked.set(request_id, q);
     look(q);
@@ -5325,7 +5505,7 @@ const handleToolCall = async (
         // puts on the request comes back as the owner's own reaction, so
         // without this the agent could approve itself. The reaction handler
         // also ignores this server's own sends; this refuses it up front.
-        if (desk.isCard(args.message_id as string))
+        if (isCard(args.message_id as string))
           throw new Error(
             "refusing to react to a permission request: only the owner answers those",
           );
@@ -5407,7 +5587,7 @@ const handleToolCall = async (
         assertAllowedChat(args.chat_id as string);
         if (!sock) throw new Error("WhatsApp not connected");
         // Nor may what the owner is asked be rewritten under their answer.
-        if (desk.isCard(args.message_id as string))
+        if (isCard(args.message_id as string))
           throw new Error("refusing to edit a permission request");
         const editKey = lookupKey(
           args.chat_id as string,
@@ -5867,21 +6047,24 @@ const handleToolCall = async (
 // life of the process - see handleToolCall.
 const stdioSeen = new Set<string>();
 mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
-  // This call may be the answer to a held permission request (it ran, so it
-  // was approved): that request's card is not sent.
+  // This call may be the answer to a permission request (it ran, so it was
+  // approved): a card not sent yet is not sent, one that was is settled.
+  const callId = req.params._meta?.["claudecode/toolUseId"];
+  rememberCall(callId);
   const answered = permissionHold.toolRan(
     req.params.name,
     req.params.arguments,
+    (id) => {
+      const known = asked.get(id)?.callId;
+      return known && callId ? known === callId : undefined;
+    },
   );
-  const callId = req.params._meta?.["claudecode/toolUseId"];
-  rememberCall(callId);
-  callArrived(req.params.name, req.params.arguments, callId);
   if (answered) {
     asked.delete(answered);
     logDiag(
       `permission_request ${answered} approved before relaying; not sent\n`,
     );
-  }
+  } else callArrived(req.params.name, req.params.arguments, callId);
   // No live connection and nothing to relay to — answer immediately
   // with today's stub text instead of letting the call queue on a dead
   // socket. Same shape the startup stub used to return (no isError, no
@@ -7251,7 +7434,8 @@ async function handlePermissionReactions(
     if (!key.id) continue;
     const entry = desk.byCard(key.id);
     const over = entry ? undefined : desk.closedByCard(key.id);
-    const cards = entry?.cards ?? over?.cards;
+    const left = leftCards.get(key.id);
+    const cards = entry?.cards ?? over?.cards ?? (left ? [left] : undefined);
     if (!cards) continue;
     const answer = reactionAnswer(reaction.text ?? "");
     if (!answer) continue;
@@ -7297,6 +7481,7 @@ async function handlePermissionReactions(
       continue;
     }
     if (entry) answerQuestion(entry, answer, card.chat);
+    else if (left) left.answer ??= answer;
     else
       say(card.chat, `Nothing changed. That question was over: ${over!.how}`);
   }

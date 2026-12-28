@@ -31,86 +31,74 @@ const REFUSED =
   "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.";
 const at = Date.parse("2026-12-28T08:36:46.081Z");
 const request = { tool: "Bash", preview: '{ "command": "touch a.txt" }', at };
-const none = new Set<string>();
 
 describe("reading an answer from the transcript", () => {
   test("open, then allowed, denied or over", () => {
     const asked = call("t1", { command: "touch a.txt" });
-    expect(findCall(asked, request, none)).toEqual({ id: "t1" });
+    expect(findCall(asked, request)).toEqual({ id: "t1" });
+    expect(findCall(`${asked}\n${result("t1", "ok")}`, request)?.outcome).toBe(
+      "allowed",
+    );
     expect(
-      findCall(`${asked}\n${result("t1", "ok")}`, request, none)?.outcome,
-    ).toBe("allowed");
-    expect(
-      findCall(`${asked}\n${result("t1", REFUSED, true)}`, request, none)
-        ?.outcome,
+      findCall(`${asked}\n${result("t1", REFUSED, true)}`, request)?.outcome,
     ).toBe("denied");
     expect(
-      findCall(`${asked}\n${result("t1", "exit 1", true)}`, request, none)
-        ?.outcome,
+      findCall(`${asked}\n${result("t1", "exit 1", true)}`, request)?.outcome,
     ).toBe("over");
   });
 
   test("the same call answered before this question came does not answer it", () => {
     const old = `${call("t0", { command: "touch a.txt" })}\n${result("t0", "ok")}`;
     expect(
-      findCall(
-        old,
-        { ...request, at: Date.parse("2026-12-28T09:00:00Z") },
-        none,
-      ),
+      findCall(old, { ...request, at: Date.parse("2026-12-28T09:00:00Z") }),
     ).toBeNull();
     expect(
-      findCall(
-        `${old}\n${call("t1", { command: "touch a.txt" })}`,
-        request,
-        none,
-      ),
+      findCall(`${old}\n${call("t1", { command: "touch a.txt" })}`, request),
     ).toEqual({ id: "t1" });
   });
 
-  test("a call cut off with its session is not mistaken for the new one", () => {
-    const text = `${call("dead", { command: "touch a.txt" })}\n${call("t1", { command: "touch a.txt" })}`;
-    expect(findCall(text, request, none)?.id).toBe("t1");
+  test("two calls that fit: it says so instead of taking one", () => {
+    const two = `${call("t1", { command: "touch a.txt" })}\n${call("t2", { command: "touch a.txt" })}`;
+    expect(findCall(two, request)).toBe("unclear");
+    // Both over: neither is known to be the one that was asked about.
+    expect(
+      findCall(`${two}\n${result("t1", "ok")}\n${result("t2", "ok")}`, request),
+    ).toBeNull();
+    // The first is over, so what is asked now is the second.
+    expect(findCall(`${two}\n${result("t1", "ok")}`, request)).toEqual({
+      id: "t2",
+    });
   });
 
-  test("another call, another question's call, a copy and a torn line are not it", () => {
+  test("another call, a copy, a torn line and odd input are not it", () => {
     expect(
-      findCall(call("t1", { command: "touch b.txt" }), request, none),
+      findCall(call("t1", { command: "touch b.txt" }), request),
     ).toBeNull();
     expect(
-      findCall(call("t1", { command: "touch a.txt" }, "Write"), request, none),
-    ).toBeNull();
-    expect(
-      findCall(
-        call("t1", { command: "touch a.txt" }),
-        request,
-        new Set(["t1"]),
-      ),
+      findCall(call("t1", { command: "touch a.txt" }, "Write"), request),
     ).toBeNull();
     const line = call("t1", { command: "touch a.txt" });
     expect(
-      findCall(
-        line.replace('"assistant"', '"api-request-blob"'),
-        request,
-        none,
-      ),
+      findCall(line.replace('"assistant"', '"api-request-blob"'), request),
     ).toBeNull();
-    expect(findCall(line.slice(20), request, none)).toBeNull();
+    expect(findCall(line.slice(20), request)).toBeNull();
+    for (const odd of ["", null, 7, [1]])
+      expect(findCall(call("t1", odd), request)).toBeNull();
   });
 
-  test("a preview Claude Code changed still fits, one it did not has to fit", () => {
-    expect(sameCall('{ "text": "one two" }', { text: "one\n\n  two" })).toBe(
-      true,
-    );
-    expect(
-      sameCall('{ "text": "a ⋯ 9 code points elided ⋯ b" }', {
-        text: "anything",
-      }),
-    ).toBe(true);
-    expect(sameCall('{ "text": "one" }', { text: "two" })).toBe(false);
-    expect(sameCall('{ "text": "one" }', { text: "one", files: ["/x"] })).toBe(
-      false,
-    );
+  test("the same to the letter, but for what Claude Code changes", () => {
+    const same = (shown: string, real: unknown) =>
+      sameCall(JSON.stringify({ x: shown }), { x: real });
+    expect(same("one two", "one\n\n  two\u200b")).toBe(true);
+    expect(same("rm -rf ./x", "rm -rf /x")).toBe(false);
+    expect(same("key [REDACTED] end", "key sk-123 end")).toBe(true);
+    expect(same("key [REDACTED] end", "key sk-123 other")).toBe(false);
+    const long = `start ${"m".repeat(50)} finish`;
+    expect(same("start ⋯ 50 code points elided ⋯ finish", long)).toBe(true);
+    expect(same("start ⋯ 50 code points elided ⋯ finished", long)).toBe(false);
+    expect(sameCall('{"x":"one"}', { x: "one", files: ["/x"] })).toBe(false);
+    expect(sameCall('{"files":["/a"]}', { files: ["/b"] })).toBe(false);
+    expect(sameCall('{"files":["/a"]}', { files: ["/a"] })).toBe(true);
     expect(sameCall('{ "text": "cut', { text: "cut" })).toBe(false);
   });
 });

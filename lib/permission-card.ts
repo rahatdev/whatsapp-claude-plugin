@@ -27,11 +27,15 @@ export type Question = {
 const MAX_DATA_CHARS = 6000;
 
 const NEW_LINE = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/g;
-// Controls, soft hyphen, zero-width and direction characters, tag characters.
-// U+200D stays: emoji are built with it.
+// Controls and everything Unicode calls ignorable or a format character: zero
+// width, direction, tags. Not U+200D and U+FE0E/F, which emoji are built with.
 const HIDDEN =
   // eslint-disable-next-line no-control-regex
-  /[\u0000-\u0008\u000e-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0\u{e0000}-\u{e007f}]/gu;
+  /(?![\u200d\ufe0e\ufe0f])[\u0000-\u0008\u000e-\u001f\u007f-\u009f\p{Default_Ignorable_Code_Point}\p{Cf}]/gu;
+// White space, and the blank braille pattern that looks like it.
+const BLANK = "[\\p{Zs}\\t\\u2800]";
+const BLANK_RUN = new RegExp(`${BLANK}{12,}`, "gu");
+const BLANK_LINE = new RegExp(`^${BLANK}*$`, "u");
 
 function clean(s: string): string {
   return (
@@ -55,13 +59,26 @@ export function oneLine(s: string, max = 80): string {
   return chars.length > max ? `${chars.slice(0, max).join("")}…` : flat;
 }
 
-/** Quotes `s`: every line behind the bar, whatever it contains. */
+/** Quotes `s`: every line behind the bar, whatever it contains. Empty space
+ *  long enough to push the rest out of sight is counted instead of drawn. */
 export function quoted(s: string): string {
-  return clean(s)
-    .replace(/\n{3,}/g, "\n\n")
-    .split("\n")
-    .map((line) => `> ${line}`)
-    .join("\n");
+  const out: string[] = [];
+  let blank = 0;
+  const flush = () => {
+    if (blank > 2) out.push(`[${blank} blank lines]`);
+    else for (let i = 0; i < blank; i++) out.push("");
+    blank = 0;
+  };
+  for (const line of clean(s).split("\n")) {
+    if (BLANK_LINE.test(line)) {
+      blank++;
+      continue;
+    }
+    flush();
+    out.push(line.replace(BLANK_RUN, (run) => ` [${[...run].length} spaces] `));
+  }
+  flush();
+  return out.map((line) => `> ${line}`).join("\n");
 }
 
 /** The call's arguments, or null when the preview is not whole JSON (an older
@@ -84,13 +101,14 @@ export function askedChat(q: Pick<Question, "preview">): string | undefined {
   return typeof chat === "string" && /@[a-z.]+$/.test(chat) ? chat : undefined;
 }
 
-/** "reply (whatsapp)" for mcp__plugin_whatsapp-channel_whatsapp__reply; any
- *  other name as it is. */
+/** "reply (whatsapp)" for this plugin's own tools. Every other server is named
+ *  in full: anyone can call theirs "whatsapp". */
 export function toolLabel(tool: string): string {
   const m = /^mcp__([\s\S]+)__([^_][\s\S]*?)$/.exec(tool);
   if (!m) return oneLine(tool, 60);
-  const server = m[1]!.replace(/^plugin_.*_/s, "").trim();
-  return oneLine(`${m[2]} (${server})`, 60);
+  const server =
+    m[1] === "plugin_whatsapp-channel_whatsapp" ? "whatsapp" : m[1]!.trim();
+  return oneLine(`${m[2]} (${server})`, 100);
 }
 
 const asText = (value: unknown): string =>
@@ -109,13 +127,18 @@ function data(q: Question): string {
     ...names.filter((name) => !isBody(name)),
     ...names.filter(isBody),
   ];
-  const lines = ordered.map((name) =>
-    ordered.length === 1
-      ? asText(args[name])
-      : isBody(name)
-        ? `${name}:\n${asText(args[name])}`
-        : `${name}: ${asText(args[name])}`,
-  );
+  // Every line of a value but the first is set in, so that none of them looks
+  // like the next argument. The last value has nothing after it to look like.
+  const setIn = (text: string) =>
+    text.replace(NEW_LINE, "\n").replaceAll("\n", "\n    ");
+  const lines = ordered.map((name, i) => {
+    const text = asText(args[name]);
+    if (ordered.length === 1) return text;
+    const last = i === ordered.length - 1;
+    return isBody(name)
+      ? `${name}:\n${last ? text : `    ${setIn(text)}`}`
+      : `${name}: ${setIn(text)}`;
+  });
   // A built-in tool's description says what the call is for. An MCP tool's is
   // that tool's manual, the same every time.
   if (
@@ -123,7 +146,7 @@ function data(q: Question): string {
     !q.tool.startsWith("mcp__") &&
     q.description !== args.description
   )
-    lines.unshift(q.description);
+    lines.unshift(setIn(q.description));
   return lines.join("\n");
 }
 
@@ -134,17 +157,25 @@ export function cardText(q: Question, to?: string): string {
   const cut = chars.length > MAX_DATA_CHARS;
   // Claude Code leaves the middle of a long argument out, with this mark.
   const partial = cut || full.includes("code points elided");
+  const shown = quoted(cut ? chars.slice(0, MAX_DATA_CHARS).join("") : full);
+  // WhatsApp folds a long message, and the end of a command is where it bites.
+  const long = shown.split("\n").length > 20 || shown.length > 700;
   return [
     `\u{1F510} *Permission request* [${q.id}]`,
     `*${oneLine(q.session, 60)}* asks to use *${toolLabel(q.tool)}*`,
     ...(to ? [`To: ${oneLine(to, 120)}`] : []),
     ...(partial
       ? ["⚠️ Too long to show whole. Read it on the Mac before you allow it."]
+      : long
+        ? ["⚠️ Long: open it and read to the end before you allow it."]
+        : []),
+    ...(full.search(HIDDEN) >= 0
+      ? ["⚠️ It has invisible characters, which are not shown here."]
       : []),
     `👍 or "yes ${q.id}" allows this one call`,
     `👎 or "no ${q.id}" denies it`,
     "",
-    quoted(cut ? chars.slice(0, MAX_DATA_CHARS).join("") : full),
+    shown,
   ].join("\n");
 }
 
@@ -154,7 +185,6 @@ export function closedText(q: Question, how: string, to?: string): string {
   return [
     how,
     `*${oneLine(q.session, 60)}*: ${toolLabel(q.tool)}${to ? `, to ${oneLine(to, 120)}` : ""}`,
-    "",
-    quoted([...data(q)].slice(0, 300).join("")),
+    ...(q.preview ? ["", quoted([...data(q)].slice(0, 300).join(""))] : []),
   ].join("\n");
 }

@@ -24,6 +24,9 @@ export type Open<Origin> = {
   /** When the owner was last reminded of it. */
   remindedAt: number;
   sending: boolean;
+  /** The owner's answer, on its way to the session. The question is over once
+   *  that session has it, not before. */
+  answer?: "allow" | "deny";
   /** The last reason it could not be sent, so the log says each one once. */
   trouble?: string;
 };

@@ -238,7 +238,7 @@ describe("owner commands Claude from their own note-to-self chat", () => {
         request_id,
         tool_name: "mcp__plugin_whatsapp-channel_whatsapp__reply",
         description: "Reply on WhatsApp.",
-        input_preview: `{ "chat_id": "${chat_id}", "text": "Visa: 2 sessions, not really mergeable as-is (different re`,
+        input_preview: `{ "chat_id": "${chat_id}", "text": "Visa: 2 sessions, not really mergeable as`,
       },
     });
   const cardFor = (id: string) =>

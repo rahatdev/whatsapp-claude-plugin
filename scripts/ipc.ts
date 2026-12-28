@@ -37,7 +37,9 @@ export type IpcMessage =
   // primary -> the one secondary that asked: the card that went out, and the
   // owner's answer.
   | { type: "card"; id: unknown; card: unknown }
-  | { type: "verdict"; id: unknown; behavior: unknown };
+  | { type: "verdict"; id: unknown; behavior: unknown }
+  // secondary -> primary: that answer arrived.
+  | { type: "took"; id: unknown };
 
 // Windows named pipes live in a fixed, flat namespace (\\.\pipe\<name>), not
 // an arbitrary filesystem path - unlike Unix domain sockets, which can just
@@ -79,6 +81,7 @@ const IPC_TYPES = new Set([
   "held",
   "card",
   "verdict",
+  "took",
 ]);
 
 function isIpcMessage(v: unknown): v is IpcMessage {
