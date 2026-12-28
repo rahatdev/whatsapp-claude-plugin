@@ -465,6 +465,29 @@ describe("one owner per chat", () => {
     expect(v.maySee({ chat_id: LID, ts: "nonsense" }, "iris")).toBe(false);
   });
 
+  test("one written before it was given is still handed to the default session", () => {
+    const v = view({ [DM]: grant("iris", { from: NOW }) });
+    const forWhom = (ms: number) =>
+      ["n1", "iris", "s1"].filter((s) =>
+        v.isFor({ chat_id: LID, ts: new Date(ms).toISOString() }, s),
+      );
+    expect(forWhom(NOW - 60_000)).toEqual(["n1"]);
+    expect(forWhom(NOW)).toEqual(["iris"]);
+  });
+
+  test("two files that disagree about its group still leave its session blind", () => {
+    const table = (session: string) =>
+      parseRoutes(file({ [G1]: route(session) })).routes;
+    const v = new RouteView(
+      [table("s1"), table("s2")],
+      false,
+      [],
+      around({ defaultName: null }),
+    );
+    for (const s of ["s1", "s2"]) expect(v.heldFrom(DM, s)).not.toBeNull();
+    expect(v.heldFrom(DM, "other")).toBeNull();
+  });
+
   test("given to two sessions, neither has it", () => {
     const both = { [DM]: grant("iris"), [LID]: grant("other") };
     expect(who(view(both), DM)).toEqual(["n1"]);

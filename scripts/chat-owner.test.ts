@@ -161,7 +161,6 @@ describe("every chat has one owner", () => {
         "buy the pills",
         OPEN,
         "nora",
-        "belongs to",
         // Dyla has something of its own waiting.
         ...(s === dyla ? [] : ["waiting"]),
       ])
@@ -193,6 +192,29 @@ describe("every chat has one owner", () => {
     expect(hers).toContain("belongs to Dyla Reset. 1 waiting");
     expect(hers).not.toContain("clubtext");
   }, 60000);
+
+  test("what a group or a person calls itself opens nothing", async () => {
+    // Its people rename the group after another chat that has a task.
+    const tasks = join(wa.dir, "tasks.md");
+    writeFileSync(
+      tasks,
+      readFileSync(tasks, "utf8") +
+        "\n- [ ] [2026-12-28 10:00] [Desk] surgerytask",
+    );
+    expect(await dyla.say("catch_up")).toContain("cut the trailer");
+    expect(await dyla.say("catch_up")).not.toContain("surgerytask");
+    expect(await nora.say("catch_up")).toContain("surgerytask");
+    // Nor does tagging tell who is in the address book: the same words for
+    // somebody saved and for nobody.
+    writeFileSync(
+      join(wa.dir, "contacts.json"),
+      JSON.stringify({ [MUM]: { name: "Mum" } }),
+    );
+    const say = (name: string) =>
+      dyla.say("reply", { chat_id: CLUB, text: `@${name}`, mentions: [name] });
+    expect(await say("Mum")).toBe(await say("Nobody At All"));
+    expect(await dyla.say("status")).not.toContain("Allowed contacts");
+  }, 20000);
 
   test("a photo in a chat that is not its own cannot be fetched", async () => {
     const id = nextId();
@@ -290,10 +312,59 @@ describe("every chat has one owner", () => {
     ).toEqual([]);
     nora = await wa.join("nora-2", { ...env, WHATSAPP_SESSION_NAME: "nora" });
     await until(() => notices(nora, MUM).length === 1);
+    // Told is not shown: a reply to what came after does not answer it.
+    const line = (which: string) => wa.logged().find((l) => l.id === which);
+    const after = await comes(MUM, "and this one?");
+    await until(() => !!nora.noteFor(after));
+    await nora.say("reply", { chat_id: MUM, text: "Yes!" });
+    expect(line(after).replied).toBe(true);
+    expect(line(id).replied).toBe(false);
     expect(await nora.say("catch_up", { chat: MUM })).toContain(
       "are you there?",
     );
-  }, 40000);
+    await nora.say("reply", { chat_id: MUM, text: "I am." });
+    expect(line(id).replied).toBe(true);
+
+    // From while nothing was connected: logged, not pushed, and said once.
+    const told = notices(nora, MUM).length;
+    await wa.arrives(
+      {
+        key: { remoteJid: MUM, fromMe: false, id: "NIGHT" },
+        messageTimestamp: wa.now() - 7200,
+        message: { conversation: "last night" },
+      },
+      "append",
+    );
+    await until(() => notices(nora, MUM).length === told + 1);
+    await pause(6000);
+    expect(notices(nora, MUM).length).toBe(told + 1);
+  }, 60000);
+
+  test("a voice note from before it was given is not for the new owner", async () => {
+    const id = nextId();
+    await wa.arrives({
+      key: { remoteJid: CLINIC_LID, fromMe: false, id },
+      message: {
+        audioMessage: {
+          mimetype: "audio/ogg",
+          ptt: true,
+          url: "SLOW oldvoice",
+        },
+      },
+    });
+    await pause(1100);
+    routes({ [CLINIC]: forAnHour("iris-id") });
+    await until(() => !!nora.noteFor(id));
+    await settle();
+    expect(iris.noteFor(id)).toBeUndefined();
+    expect(await everything(iris)).not.toContain("oldvoice");
+    // Writing to the number answers what came under the other id.
+    const asked = await comes(CLINIC_LID, "which day?");
+    await until(() => !!iris.noteFor(asked));
+    await iris.say("reply", { chat_id: CLINIC, text: "Tuesday" });
+    expect(wa.logged().find((l) => l.id === asked).replied).toBe(true);
+    routes();
+  }, 30000);
 
   test("the session it was given to leaves: the chat goes back with what waits", async () => {
     routes({ [CLINIC]: forAnHour("iris-id") });
@@ -324,6 +395,24 @@ describe("every chat has one owner", () => {
     );
     older.leave();
   }, 20000);
+
+  // Last: the connection moves.
+  test("what nobody saw is still known to the next holder of the connection", async () => {
+    await nora.stop();
+    const id = await comes(MUM, "nobody saw this");
+    await settle();
+    await holder.stop();
+    await until(() => dyla.stderr.includes("won the singleton lock"), 20000);
+    await wa.movedTo(dyla);
+    nora = await wa.join("nora-3", { ...env, WHATSAPP_SESSION_NAME: "nora" });
+    await until(() => notices(nora, MUM).length === 1);
+    const next = await comes(MUM, "hello again");
+    await until(() => !!nora.noteFor(next));
+    await nora.say("reply", { chat_id: MUM, text: "hi" });
+    expect(wa.logged().find((l) => l.id === id).replied).toBe(false);
+    // It holds the connection now, and is handed no more for it.
+    expect(dyla.noteFor(next)).toBeUndefined();
+  }, 60000);
 });
 
 describe("beside an older holder of the connection", () => {
@@ -359,6 +448,7 @@ describe("beside an older holder of the connection", () => {
         "unreplied",
         "wait_for_messages",
         "list_groups",
+        "status",
       ])
         expect(await iris.say(tool)).toContain("older version");
     } finally {

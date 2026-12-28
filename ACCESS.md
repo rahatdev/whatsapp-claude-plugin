@@ -180,6 +180,7 @@ Sending does not change: a session can still write to any allowed chat, and the 
 
 No tool, no message and no session can do this: only what is written in the file counts.
 So the file is as good as the program that writes it, and an agent that may edit it can give itself a chat. Deny your agents that folder.
+As with groups, this is not a wall against a session that can run any command as your user. Such a session can read `messages.jsonl`, and it can connect to the plugin's local socket with a routes file of its own.
 
 Without `WHATSAPP_SELF_CHAT_SESSION`, direct messages and free groups go to every session that has no group of its own, as before, and `chats` still works.
 A session of a version before 0.38.0 does not say its name, so it is handed only what it was given by its id, and your own chat, which it sorts out itself. Restart every session on the account.

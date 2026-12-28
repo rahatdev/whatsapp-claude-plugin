@@ -311,9 +311,29 @@ export class RouteView {
    *      of its own: people it does not work for write there, so it is handed
    *      that group and nothing else. */
   heldFrom(chatId: string, session: string): Held | null {
+    return this.held(chatId, session, this.grantOf(chatId));
+  }
+
+  /** Whether a message is to be handed to this session. Not quite whether the
+   *  chat is its own: one written before a chat was given away for a time is
+   *  still the default session's, however long its voice note took to
+   *  transcribe or the line to come back. */
+  isFor(message: { chat_id: string; ts: string }, session: string): boolean {
+    const grant = this.grantOf(message.chat_id);
+    const during =
+      grant !== null &&
+      Date.parse(message.ts) >= this.since(message.chat_id, grant.session);
+    return this.held(message.chat_id, session, during ? grant : null) === null;
+  }
+
+  private held(
+    chatId: string,
+    session: string,
+    grant: ChatGrant | null,
+  ): Held | null {
     const route = this.routeOf(chatId);
     if (route === "unknown") return { by: "unknown" };
-    const given = route ?? this.grantOf(chatId);
+    const given = route ?? grant;
     if (given)
       return session !== "" && given.session === session
         ? null
@@ -333,13 +353,14 @@ export class RouteView {
       : null;
   }
 
+  /** Whether any file ties a group to this session, also one that another
+   *  file ties to somebody else: strangers write to it all the same. */
   private hasGroup(session: string): boolean {
     return (
       session !== "" &&
-      this.tied().some((id) => {
-        const route = this.routeOf(id);
-        return route !== "unknown" && route?.session === session;
-      })
+      this.tables.some((table) =>
+        [...table.values()].some((route) => route.session === session),
+      )
     );
   }
 

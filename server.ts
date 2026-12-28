@@ -65,6 +65,7 @@ import { homedir } from "os";
 import { join, extname, sep, basename, resolve } from "path";
 import {
   isReservedAllToken,
+  type MentionPair,
   mentionContent,
   mentionsInChat,
   normalizeMentionJids,
@@ -260,6 +261,9 @@ const TASKS_FILE = join(STATE_DIR, "tasks.md");
 // The cards of questions that are open, for the next holder of the connection
 // (see leftCards). Ids and which session asked for which tool; no message text.
 const OPEN_CARDS_FILE = join(STATE_DIR, ".permission-cards.json");
+// The ids of waiting messages that nobody was handed (see handedToNobody), for
+// the next holder of the connection.
+const UNSEEN_FILE = join(STATE_DIR, ".unseen-messages.json");
 const AGED_OUT_FILE = join(STATE_DIR, ".aged-out-chats.json");
 const LOCK_FILE = join(STATE_DIR, ".server.lock");
 const IPC_TOKEN_FILE = join(STATE_DIR, ".ipc-token");
@@ -959,7 +963,49 @@ const seenBy = new Map<string, Set<string>>();
 // For tellWhatWaits: what a tied group's session was told is waiting, and what
 // came in while a group was held back and nobody was there to be handed it.
 const toldAbout = new Map<string, Set<string>>();
+// Kept until the message is seen or answered, also when it was told of: a
+// notice is a number, and a reply after it must not answer what it did not
+// show. On disk too, or a new holder of the connection would take them as seen.
 const handedToNobody = new Set<string>();
+let unseenOnDisk = "[]";
+
+function saveUnseen(): void {
+  const text = JSON.stringify([...handedToNobody]);
+  if (STATIC || text === unseenOnDisk) return;
+  try {
+    const tmp = `${UNSEEN_FILE}.tmp`;
+    writeFileSync(tmp, text, { mode: 0o600 });
+    renameSync(tmp, UNSEEN_FILE);
+    unseenOnDisk = text;
+  } catch (e) {
+    logDiag(`${LOG_PREFIX}: unseen messages not saved: ${e}\n`);
+  }
+}
+
+function loadUnseen(): void {
+  try {
+    const ids: unknown = JSON.parse(readFileSync(UNSEEN_FILE, "utf8"));
+    if (Array.isArray(ids))
+      for (const id of ids) if (typeof id === "string") handedToNobody.add(id);
+  } catch {} // none yet
+}
+
+/** A message that is logged and pushed to nobody: from while this server was
+ *  offline. */
+function keptForLater(chatId: string, id: string): void {
+  if (!chatsNow().isOwned(chatId)) return;
+  handedToNobody.add(id);
+  saveUnseen();
+}
+
+/** Whether two ids are one chat: a person has two (phone number and @lid). */
+function sameChat(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (!groupRoutes.active || a.endsWith("@g.us") || b.endsWith("@g.us"))
+    return false;
+  const key = contactKey(a);
+  return key !== "" && key === contactKey(b);
+}
 
 function noteFor(
   notes: Map<string, Set<string>>,
@@ -1006,10 +1052,14 @@ function handOut(
   const chat = params.meta.chat_id;
   const owned = view.isOwned(chat);
   const id = String(params.meta.message_id ?? "");
+  const message = {
+    chat_id: chat,
+    ts: String(params.meta.ts ?? new Date().toISOString()),
+  };
   // Not into this session when the self-chat belongs to another one either;
   // the secondaries decide that for themselves.
   const mine =
-    view.heldFrom(chat, SESSION_KEY) === null &&
+    view.isFor(message, SESSION_KEY) &&
     !withholdFromSession(params, SELF_CHAT_HANDLER, SESSION_NAME);
   if (mine)
     mcp
@@ -1025,7 +1075,7 @@ function handOut(
   let handed = false;
   for (const [s, session] of secondarySockets) {
     if (s.destroyed) continue;
-    if (view.heldFrom(chat, session) !== null) {
+    if (!view.isFor(message, session)) {
       // A version that does not say its name still sorts the owner's own chat
       // out for itself. Kept from it, the session they talk to would fall
       // silent until it is restarted.
@@ -1039,11 +1089,13 @@ function handOut(
     // For one session, and the primary's has a group of its own to mind.
     if (!everyone && !owned) break;
   }
-  if (handed && !mine && (owned || params.meta.self_chat !== "true"))
-    onHanded?.();
+  if (handed && !mine) onHanded?.();
   // Nobody has it, or one that has the chat only for a time: whoever it goes
   // back to has not seen it.
-  if ((owned && !handed && !mine) || view.grantOf(chat)) handedToNobody.add(id);
+  if ((owned && !handed && !mine) || view.grantOf(chat)) {
+    handedToNobody.add(id);
+    saveUnseen();
+  }
   return mine || handed;
 }
 
@@ -1099,7 +1151,7 @@ function tellWhatWaits(): void {
   for (const ids of [handedToNobody, ...seenBy.values(), ...toldAbout.values()])
     for (const id of ids) if (!live.has(id)) ids.delete(id);
 
-  const unseen = new Map<string, { to: string | null; ids: string[] }>();
+  const unseen = new Map<string, { to: string[]; ids: string[] }>();
   for (const m of waiting) {
     const given = view.givenTo(m.chat_id);
     if (given === "unknown") continue;
@@ -1118,18 +1170,18 @@ function tellWhatWaits(): void {
         handedToNobody.delete(m.id);
         continue;
       }
-      if (theirs.length === 0) continue; // it waits until one is here
+      // Nobody it belongs to is here: it waits until one is.
+      if (theirs.every((s) => toldAbout.get(s)?.has(m.id))) continue;
+      const free = unseen.get(m.chat_id) ?? { to: theirs, ids: [] };
+      free.ids.push(m.id);
+      unseen.set(m.chat_id, free);
+      continue;
     }
-    // `to` null: the chat was given to nobody by name (its time ran out, the
-    // tie is gone, the file was unreadable). Whoever it belongs to now is
-    // told, and only of what they were not handed.
-    const chat = unseen.get(m.chat_id) ?? {
-      to: given ? given.session : null,
-      ids: [],
-    };
+    const chat = unseen.get(m.chat_id) ?? { to: [given.session!], ids: [] };
     chat.ids.push(m.id);
     unseen.set(m.chat_id, chat);
   }
+  saveUnseen();
   // Told is told only once it has arrived, so the next tick looks again.
   if (unseen.size > 0) waitingKey = "";
   for (const [chat, { to, ids }] of unseen) {
@@ -1156,8 +1208,10 @@ function tellWhatWaits(): void {
         everyone: true,
         what: "waiting notice",
         onHanded: () => {
-          if (to !== null) noteFor(toldAbout, to, ids);
-          else for (const id of ids) handedToNobody.delete(id);
+          for (const session of to) noteFor(toldAbout, session, ids);
+          // Without a routes file nothing is noted; told is all it can be.
+          if (!groupRoutes.active)
+            for (const id of ids) handedToNobody.delete(id);
         },
       },
     );
@@ -1744,6 +1798,7 @@ async function becomePrimary(): Promise<void> {
   loadPolls();
   // Which groups are tied is not known, and was not to whoever held the
   // connection before: what waits in a group now was handed to nobody.
+  loadUnseen();
   if (groupRoutes.now().unreadable)
     for (const m of getUnreplied())
       if (m.chat_id.endsWith("@g.us")) handedToNobody.add(m.id);
@@ -3231,7 +3286,7 @@ function markReplied(chat_id: string, onlyIds?: ReadonlySet<string>): void {
       try {
         const entry = JSON.parse(line) as MessageLogEntry;
         if (onlyIds && !onlyIds.has(entry.id)) return line;
-        if (entry.chat_id === chat_id && !entry.replied) {
+        if (sameChat(entry.chat_id, chat_id) && !entry.replied) {
           entry.replied = true;
           return JSON.stringify(entry);
         }
@@ -3372,7 +3427,7 @@ function unrepliedFor(
     { held: Held; entries: MessageLogEntry[] }
   >();
   for (const entry of getUnreplied()) {
-    if (onlyChat && entry.chat_id !== onlyChat) continue;
+    if (onlyChat && !sameChat(entry.chat_id, onlyChat)) continue;
     const held = view.heldFrom(entry.chat_id, session);
     if (!held) {
       if (view.maySee(entry, session)) entries.push(entry);
@@ -5319,7 +5374,7 @@ function olderPrimaryRefusal(
   const view = chatsNow();
   if (
     view.isBlind(SESSION_KEY) &&
-    ([...READS, "list_groups"].includes(tool) ||
+    ([...READS, "list_groups", "status"].includes(tool) ||
       (tool === "reply" && args.reply_to))
   )
     return "the session that holds the WhatsApp connection runs an older version of this plugin, which cannot keep other sessions' chats from this one. Restart that session (or close it), then try again";
@@ -5349,7 +5404,9 @@ function assertReadable(chatId: string, caller: string): void {
     throw new Error(
       "this chat does not belong to this session; nothing of it is shown here",
     );
-  const waiting = getUnreplied().filter((m) => m.chat_id === chatId).length;
+  const waiting = getUnreplied().filter((m) =>
+    sameChat(m.chat_id, chatId),
+  ).length;
   throw new Error(
     `this ${chatId.endsWith("@g.us") ? "group" : "chat"} ${heldReason(held)}. ${waiting} message(s) waiting; nothing of it is shown here`,
   );
@@ -5373,6 +5430,45 @@ function assertSameChat(
     throw new Error("that message id is from another chat");
 }
 
+/** Tags for a session that is to know nothing of other chats: looked up among
+ *  the people of this chat alone, with one answer for everybody else, saved
+ *  contact or not. */
+async function mentionsOfMembers(
+  chatId: string,
+  named: string[],
+): Promise<MentionPair[]> {
+  const people = chatId.endsWith("@g.us")
+    ? (
+        await withTimeout(
+          sock!.groupMetadata(chatId),
+          GROUP_NAME_QUERY_TIMEOUT_MS,
+          "group member list",
+        )
+      ).participants
+    : [{ id: chatId }];
+  const keys = new Set(
+    people.flatMap((p) =>
+      [p.id, (p as { phoneNumber?: string }).phoneNumber].flatMap((j) =>
+        j ? [contactKey(j)] : [],
+      ),
+    ),
+  );
+  const theirs = Object.fromEntries(
+    Object.entries(contactsMap).filter(([key]) => keys.has(key)),
+  );
+  try {
+    const pairs = mentionsInChat(
+      normalizeMentionJids(named, lidMap, jidNormalizedUser, theirs),
+      people,
+      jidNormalizedUser,
+    );
+    if (pairs.every((m) => m.inChat)) return pairs;
+  } catch {}
+  throw new Error(
+    "a mention is not somebody of this chat, or not clear; use the user_id from their message, or send it without the tag",
+  );
+}
+
 /** The ids a send into this chat answers: what waits there now. In a chat that
  *  was given to a session, only what its sender has seen (seenBy): nothing for
  *  a session it does not belong to, and for its own not what came in while
@@ -5387,7 +5483,7 @@ function answeredBy(chatId: string, caller: string): Set<string> {
     getUnreplied()
       .filter(
         (m) =>
-          m.chat_id === chatId &&
+          sameChat(m.chat_id, chatId) &&
           (seen.has(m.id) || (!given && !handedToNobody.has(m.id))),
       )
       .map((m) => m.id),
@@ -5446,11 +5542,7 @@ const handleToolCall = async (
         assertAllowedChat(template.chat_id);
         // Snapshot before the await, same as `reply`: a customer message
         // landing while the Graph POST is in flight is not answered by it.
-        const templateRepliedIds = new Set(
-          getUnreplied()
-            .filter((m) => m.chat_id === template.chat_id)
-            .map((m) => m.id),
-        );
+        const templateRepliedIds = answeredBy(template.chat_id, caller);
         const sent = await sock.sendTemplate(template.chat_id, {
           name: template.name,
           language: template.language,
@@ -5485,7 +5577,11 @@ const handleToolCall = async (
         const reply_to = args.reply_to as string | undefined;
         const files = (args.files as string[] | undefined) ?? [];
         const rawMentions = (args.mentions as string[] | undefined) ?? [];
-        const isAllToken = (m: string) => isReservedAllToken(m, contactsMap);
+        // A session that is to know nothing of other chats cannot use this to
+        // ask who is in the address book: it tags members of this chat only.
+        const blind = chatsNow().isBlind(caller);
+        const isAllToken = (m: string) =>
+          isReservedAllToken(m, blind ? {} : contactsMap);
 
         // Checked before any mention work: "all" triggers a live
         // groupMetadata() fetch below, and that must never run for a chat
@@ -5508,12 +5604,16 @@ const handleToolCall = async (
           : undefined;
         assertSameChat(quotedMsg?.key, chat_id);
 
-        let mentionJids = normalizeMentionJids(
-          rawMentions.filter((m) => !isAllToken(m)),
-          lidMap,
-          jidNormalizedUser,
-          contactsMap,
-        );
+        const named = rawMentions.filter((m) => !isAllToken(m));
+        let mentionJids =
+          blind && named.length
+            ? await mentionsOfMembers(chat_id, named)
+            : normalizeMentionJids(
+                named,
+                lidMap,
+                jidNormalizedUser,
+                contactsMap,
+              );
         const tagAll = rawMentions.some(isAllToken);
         let roster: GroupMetadata | undefined;
         let allByList: string[] | undefined;
@@ -5947,7 +6047,9 @@ const handleToolCall = async (
               : "Cloud API is not ready. Check configuration and diag.log.",
             "Listener readiness does not verify public HTTPS delivery or WABA subscription; send a test DM.",
             `DM policy: ${access.dmPolicy}`,
-            `Allowed contacts: ${access.allowFrom.length}`,
+            ...(chatsNow().isBlind(caller)
+              ? []
+              : [`Allowed contacts: ${access.allowFrom.length}`]),
             `Permission owner: ${permissionTarget(access) ? "configured" : "missing or revoked; set an allowlisted personal contact as owner"}`,
             "Supported: DMs, replies, reactions, attachments, approved templates. Groups, message editing and read receipts are unavailable in this mode.",
             "Free-form replies require an open 24-hour service window. Meta fees and AI-provider rules apply.",
@@ -5961,9 +6063,9 @@ const handleToolCall = async (
           lines.push(`Connected as ${ownJid}`);
           const access = loadAccess();
           lines.push(`DM policy: ${access.dmPolicy}`);
-          lines.push(`Allowed contacts: ${access.allowFrom.length}`);
           const view = chatsNow();
           const blind = view.isBlind(caller);
+          if (!blind) lines.push(`Allowed contacts: ${access.allowFrom.length}`);
           const groups = Object.entries(access.groups).filter(
             ([gid]) => !blind || !view.heldFrom(gid, caller),
           );
@@ -6093,9 +6195,15 @@ const handleToolCall = async (
         const owner = ownerDisplayName();
         // One chat on request: the owner drafts a message to someone and
         // wants that room in view, not every chat they have (2026-08-27).
-        const want = String(args.chat ?? "")
+        const asked = String(args.chat ?? "")
           .trim()
           .toLowerCase();
+        // A person's chat under whichever of their two ids it is logged.
+        const want =
+          (/@(lid|s\.whatsapp\.net)$/.test(asked) &&
+            !byChat.has(asked) &&
+            [...byChat.keys()].find((id) => sameChat(id, asked))) ||
+          asked;
         // Session start is COUNTS ONLY (owner, 2026-09-05). Message text
         // appears in exactly one place - when a chat is named - so opening a
         // session no longer reads every letter in the mailbox aloud.
@@ -6280,9 +6388,10 @@ const handleToolCall = async (
               .filter((l) => l.trimStart().startsWith("- [ ]"))
               .filter((l) =>
                 // One that is to know nothing of other chats is shown only
-                // what names its own; a task says what was asked and by whom.
+                // what names its own, and by id: what a chat is called is up
+                // to the people in it, who could call it like another one.
                 blind
-                  ? own.some((id) => taskNames(l, names(id)))
+                  ? own.some((id) => taskNames(l, [id]))
                   : !heldGroups.some((id) => taskNames(l, names(id))),
               );
             if (open.length) {
@@ -7035,7 +7144,7 @@ async function handlePollVote(
     direction: "in",
     ...(groupName && groupName !== chatJid ? { group_name: groupName } : {}),
   });
-  if (backlog) return;
+  if (backlog) return keptForLater(chatJid, messageId);
   const notifyParams = {
     content: text,
     meta: {
@@ -7520,7 +7629,7 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
 
   // A backlog line is logged (above) and shows in catch_up/unreplied; it is
   // never pushed live - the session reads it when it asks.
-  if (backlog) return;
+  if (backlog) return keptForLater(remoteJid, messageId);
 
   // Emit channel notification. Built once and reused for the broadcast
   // below so a secondary's session sees byte-identical content to the

@@ -72,6 +72,8 @@ WhatsApp (phone) ←─ Baileys ─→ MCP Server (server.ts) ←─ stdio ─�
                             ├─ polls.json       (send_poll's polls + the secret their votes need, 30 days)
                             ├─ .permission-cards.json  (cards of open permission questions, so the next
                             │                    primary knows them; ids and tool names, no text)
+                            ├─ .unseen-messages.json  (ids of waiting messages that no session was
+                            │                    handed; written only when chats have owners)
                             ├─ .aged-out-chats.json  (hashed chat_id -> when a WAITING line
                             │                    was pruned; 30 days; never written in static mode)
                             └─ inbox/     (attachments, pruned to the same horizon as messages.jsonl)
