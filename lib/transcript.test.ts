@@ -145,6 +145,15 @@ describe("previews as Claude Code writes them", () => {
     });
   });
 
+  test("a huge value with masked parts is given up on, not searched for seconds", () => {
+    const text = "ab".repeat(500_000);
+    const start = performance.now();
+    expect(sameCall('{"x":"a [REDACTED] zz [REDACTED] b"}', { x: text })).toBe(
+      false,
+    );
+    expect(performance.now() - start).toBeLessThan(1500);
+  });
+
   test("a text that only talks about the mark is compared like any other", () => {
     const text = "a\n\u22ef 5 code points elided \u22ef\nb";
     const preview = JSON.stringify({ text });

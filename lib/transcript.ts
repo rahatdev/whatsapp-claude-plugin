@@ -94,6 +94,8 @@ const GAP = /\0⋯ [\d,]+ code points elided ⋯\0|\[REDACTED\]/;
 const asText = (v: unknown): string =>
   typeof v === "string" ? v : (JSON.stringify(v) ?? "");
 
+const MAX_SEARCH = 20_000;
+
 const at = (real: string[], shown: string[], from: number): boolean =>
   from >= 0 &&
   from + shown.length <= real.length &&
@@ -106,6 +108,8 @@ function sameValue(shown: unknown, value: unknown): boolean {
   const last = parts.at(-1)!;
   if (parts.length === 1)
     return first.length === real.length && at(real, first, 0);
+  // Looking for the parts between takes long in a huge value.
+  if (parts.length > 2 && real.length > MAX_SEARCH) return false;
   // Shown in parts: each has to be there, in order, first and last in place.
   const end = real.length - last.length;
   if (!at(real, first, 0) || !at(real, last, end)) return false;
