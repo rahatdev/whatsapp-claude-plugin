@@ -811,7 +811,11 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
         // deliberately not the unreplied-suffix wrapper: the secondary adds
         // that itself from the shared message log, and doing it here too
         // would append it twice.
-        void handleToolCall({ params: { name, arguments: args } }, seen, caller)
+        void handleToolCall(
+          { params: { name, arguments: args } },
+          seen,
+          caller,
+        )
           .then((result) => {
             if (!socket.destroyed) {
               socket.write(encode({ type: "result", id, result }));
@@ -4866,11 +4870,12 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
                 files: {
                   type: "array",
                   items: { type: "string" },
-                  description: `Absolute file paths to attach. Images send as photos, videos as video, .mp3/.m4a as audio, and an Ogg Opus .ogg/.opus as a voice note (Cloud API: .ogg as plain audio); other types as documents. ${
-                    PROVIDER === "cloud-api"
-                      ? "Max 16MB each."
-                      : "Max 100MB each; anything over 16MB, a video or photo included, goes as a document."
-                  }`,
+                  description:
+                    `Absolute file paths to attach. Images send as photos, videos as video, .mp3/.m4a as audio, and an Ogg Opus .ogg/.opus as a voice note (Cloud API: .ogg as plain audio); other types as documents. ${
+                      PROVIDER === "cloud-api"
+                        ? "Max 16MB each."
+                        : "Max 100MB each; anything over 16MB, a video or photo included, goes as a document."
+                    }`,
                 },
               },
               required: ["chat_id", "text"],
@@ -5831,11 +5836,7 @@ const handleToolCall = async (
         // cancelled client-side rather than answered. The margin covers the
         // re-check tick and any client configured tighter than the default.
         const arrived = await waitForUnreplied(40_000, seen, caller);
-        noteFor(
-          seenBy,
-          caller,
-          arrived.map((m) => m.id),
-        );
+        noteFor(seenBy, caller, arrived.map((m) => m.id));
         const { held } = unrepliedFor(caller);
         // Not "new": the first call on a connection hands over the backlog.
         const text = arrived.length
@@ -5967,11 +5968,7 @@ const handleToolCall = async (
           // exact follow-up call is the difference between a warning and a
           // dead end.
           const shown = entries.filter((e) => awaitingReply(e)).length;
-          noteFor(
-            seenBy,
-            caller,
-            entries.map((e) => e.id),
-          );
+          noteFor(seenBy, caller, entries.map((e) => e.id));
           const onlySeen = view.routeOf(chatId) !== null;
           const hidden = unreplied > shown ? unreplied - shown : 0;
           const header = `=== ${name} (chat_id=${chatId})${

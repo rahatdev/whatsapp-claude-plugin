@@ -99,13 +99,57 @@ describe("reading an answer from the transcript", () => {
     expect(same("rm -rf ./x", "rm -rf /x")).toBe(false);
     expect(same("key [REDACTED] end", "key sk-123 end")).toBe(true);
     expect(same("key [REDACTED] end", "key sk-123 other")).toBe(false);
-    const long = `start ${"m".repeat(50)} finish`;
-    expect(same("start ⋯ 50 code points elided ⋯ finish", long)).toBe(true);
-    expect(same("start ⋯ 50 code points elided ⋯ finished", long)).toBe(false);
     expect(sameCall('{"x":"one"}', { x: "one", files: ["/x"] })).toBe(false);
     expect(sameCall('{"files":["/a"]}', { files: ["/b"] })).toBe(false);
     expect(sameCall('{"files":["/a"]}', { files: ["/a"] })).toBe(true);
     expect(sameCall('{ "text": "cut', { text: "cut" })).toBe(false);
+  });
+});
+
+// Taken from a real session (Claude Code 2.1.358).
+describe("previews as Claude Code writes them", () => {
+  test("quotes, joiners and the rest of an odd text", () => {
+    const preview =
+      '{ "chat_id": "6@s.whatsapp.net", "text": "q\\" a\u00b7 b\u00b7 c\u00b7 d\u00b7 e\u2014 g\u2026 h` i* s\u2764 t\u{1f468} \u{1f469} \u{1f467} z\\\\n end" }';
+    const input = {
+      chat_id: "6@s.whatsapp.net",
+      text: 'q" a\u2019 b\u2018 c\u201c d\u201d e\u2014 g\u2026 h` i* s\u2764\ufe0f t\u{1f468}\u200d\u{1f469}\u200d\u{1f467} z\\n end',
+    };
+    expect(sameCall(preview, input)).toBe(true);
+    expect(sameCall(preview, { ...input, text: input.text + "s" })).toBe(false);
+    expect(
+      sameCall(preview, { ...input, text: input.text.replace("e", "f") }),
+    ).toBe(false);
+  });
+
+  const numbers = (to: number) =>
+    Array.from({ length: to }, (_, i) => `${i + 1} `).join("");
+  // 3498 characters stay, half on each side.
+  const shorten = (text: string) =>
+    `{ "chat_id": "6@s.whatsapp.net", "text": "${text.slice(0, 1749).trim()}\n\u22ef ${text.length - 3498} code points elided \u22ef\n${text.slice(-1749)}" }`;
+  const input = { chat_id: "6@s.whatsapp.net", text: numbers(1100) };
+
+  test("a long text, with its middle left out", () => {
+    const preview = shorten(input.text);
+    expect(preview).toContain("\n\u22ef 895 code points elided \u22ef\n");
+    expect(sameCall(preview, input)).toBe(true);
+    expect(sameCall(preview, { ...input, text: `${input.text}1101` })).toBe(
+      false,
+    );
+    // The same at both ends, and longer or shorter between them.
+    const middle =
+      input.text.slice(0, 2000) + "x".repeat(40) + input.text.slice(2000);
+    expect(sameCall(preview, { ...input, text: middle })).toBe(false);
+    expect(findCall(call("t1", input), { tool: "Bash", preview, at })).toEqual({
+      id: "t1",
+    });
+  });
+
+  test("a text that only talks about the mark is compared like any other", () => {
+    const text = "a\n\u22ef 5 code points elided \u22ef\nb";
+    const preview = JSON.stringify({ text });
+    expect(sameCall(preview, { text })).toBe(true);
+    expect(sameCall(preview, { text: "a 12345 b" })).toBe(false);
   });
 });
 

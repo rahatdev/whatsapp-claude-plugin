@@ -175,6 +175,22 @@ describe("a permission card", () => {
     expect(cardText(ask({ text: "short" }))).not.toContain("Too long");
   });
 
+  test("one with its middle left out still names who it goes to", () => {
+    // The raw line breaks are what Claude Code 2.1.358 writes.
+    const preview =
+      '{ "chat_id": "1@s.whatsapp.net", "text": "start\n\u22ef 895 code points elided \u22ef\nend" }';
+    const q = ask(preview);
+    expect(askedChat(q)).toBe("1@s.whatsapp.net");
+    const card = cardText(q, "Klinik");
+    expect(card).toContain("Too long to show whole");
+    expect(card).not.toContain("invisible");
+    expect(quotedLines(card)).toEqual([
+      "start",
+      "\u22ef 895 code points elided \u22ef",
+      "end",
+    ]);
+  });
+
   test("a built-in tool's reason is shown, an MCP tool's manual is not", () => {
     const bash = cardText(
       ask(

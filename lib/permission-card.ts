@@ -82,16 +82,24 @@ export function quoted(s: string): string {
 }
 
 /** The call's arguments, or null when the preview is not whole JSON (an older
- *  Claude Code cuts it at 200 characters). */
+ *  Claude Code cuts it at 200 characters).
+ *
+ *  Where a long value's middle is left out, the mark stands between two raw
+ *  line breaks (seen on 2.1.358), which JSON does not allow in a string. They
+ *  come out as U+0000 here: every line break of the text itself is written
+ *  "\\n" in a preview, so nothing else can look like the mark. */
 export function previewArgs(preview: string): Record<string, unknown> | null {
-  try {
-    const value: unknown = JSON.parse(preview);
-    return typeof value === "object" && value !== null && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
+  for (const text of [preview, preview.replace(/\n/g, "\\u0000")]) {
+    try {
+      const value: unknown = JSON.parse(text);
+      return typeof value === "object" &&
+        value !== null &&
+        !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : null;
+    } catch {}
   }
+  return null;
 }
 
 /** The chat a WhatsApp call would write to. Only ever the argument of that
@@ -112,7 +120,10 @@ export function toolLabel(tool: string): string {
 }
 
 const asText = (value: unknown): string =>
-  typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+  (typeof value === "string"
+    ? value
+    : (JSON.stringify(value) ?? "")
+  ).replaceAll("\0", "\n");
 
 /** The arguments as text to quote. Free text goes last and under its own
  *  heading, so nothing written in it can pass for another argument. */

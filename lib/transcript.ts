@@ -81,34 +81,49 @@ function outcomeOf(block: { is_error?: unknown; content?: unknown }): Outcome {
     : "over";
 }
 
-// What Claude Code changes in a preview: it folds white space, takes out
-// invisible characters, masks secrets, and leaves out the middle of a long
-// value. Everything else has to be the same to the letter: `rm -rf ./x` is not
-// `rm -rf /x`. A change not known here makes two calls differ, and then the
-// question just stays open.
-const plain = (s: string) =>
-  s
-    .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
-    .replace(/\s+/g, " ")
-    .trim();
-const GAP = /⋯ [\d,]+ code points elided ⋯|\[REDACTED\]/;
+// What Claude Code 2.1.358 changes in a preview: a run of white space and
+// invisible characters becomes one space, a curly quote becomes "·", a secret
+// "[REDACTED]", and a long value loses its middle to a mark with the number of
+// characters gone. Everything else has to be the same to the letter:
+// `rm -rf ./x` is not `rm -rf /x`. A change not known here makes two calls
+// differ, and then the question just stays open.
+const plain = (s: string): string[] => [
+  ...s.replace(/[\s\p{Default_Ignorable_Code_Point}]+/gu, " ").trim(),
+];
+const GAP = /\0⋯ [\d,]+ code points elided ⋯\0|\[REDACTED\]/;
 const asText = (v: unknown): string =>
   typeof v === "string" ? v : (JSON.stringify(v) ?? "");
 
-function sameValue(shown: unknown, real: unknown): boolean {
-  const a = plain(asText(shown));
-  const b = plain(asText(real));
-  const parts = a.split(GAP).map((part) => part.trim());
-  if (parts.length === 1) return a === b;
+const at = (real: string[], shown: string[], from: number): boolean =>
+  from >= 0 &&
+  from + shown.length <= real.length &&
+  shown.every((c, i) => c === "·" || c === real[from + i]);
+
+function sameValue(shown: unknown, value: unknown): boolean {
+  const real = plain(asText(value));
+  const parts = asText(shown).split(GAP).map(plain);
+  const first = parts[0]!;
+  const last = parts.at(-1)!;
+  if (parts.length === 1)
+    return first.length === real.length && at(real, first, 0);
   // Shown in parts: each has to be there, in order, first and last in place.
-  if (!b.startsWith(parts[0]!) || !b.endsWith(parts.at(-1)!)) return false;
-  let from = 0;
-  for (const part of parts) {
-    const i = b.indexOf(part, from);
-    if (i < 0) return false;
-    from = i + part.length;
+  const end = real.length - last.length;
+  if (!at(real, first, 0) || !at(real, last, end)) return false;
+  let from = first.length;
+  for (const part of parts.slice(1, -1)) {
+    while (from + part.length <= end && !at(real, part, from)) from++;
+    if (from + part.length > end) return false;
+    from += part.length;
   }
-  return true;
+  if (from > end) return false;
+  // With one mark and nothing masked, as many are missing as it says. A space
+  // or two at the cuts may be lost on the way.
+  const gone = /^[^]*\0⋯ ([\d,]+) code/.exec(asText(shown))?.[1];
+  return (
+    parts.length > 2 ||
+    gone === undefined ||
+    Math.abs(end - from - Number(gone.replaceAll(",", ""))) <= 3
+  );
 }
 
 /** Whether `input` is the call a request's preview shows. An unreadable
