@@ -181,11 +181,34 @@ Leave the setting out (the default) and everything you send there goes to Claude
 
 ### Permission relay
 
-When Claude needs to run a tool that requires approval and no one is at the terminal, the request is forwarded to all allowlisted WhatsApp contacts. Reply `yes <code>` or `no <code>` from WhatsApp to approve or deny.
+When Claude asks for permission to use a tool, the question also goes to your own chat on the phone.
+It does not matter which session asks: the one that holds the WhatsApp connection sends the card for all of them.
+The one chat it goes to, and the only one that can answer, is the [`owner`](./ACCESS.md) in `access.json`. A group is never that chat, even when it is set by hand.
 
-A request waits 3 seconds before it is sent.
-If the tool runs in that time, because a hook or the terminal approved it, no card is sent.
+The card says which session asks, for which tool, who a WhatsApp message would go to, and the text or command.
+Everything a model or a contact may have written stands behind a quote bar, below the card's own lines, so it cannot pass for them.
+
+- 👍 on the card, or `yes <code>`, allows that one call in that one session.
+- 👎 on the card, or `no <code>`, denies it.
+- Answer on the Mac and the card changes to say that it is over. An answer that comes after that changes nothing, and you are told so. A command you allowed on the Mac counts as answered once it has finished.
+- While the session waits it cannot read your messages. Write to it and the plugin itself, not Claude, sends the question again with the reason for the silence.
+- A question with choices (AskUserQuestion) or a plan to approve can only be answered on the Mac: Claude Code does not pass those on. Write to the session while it waits on one and the plugin says so.
+
+The session must be started with the channel flag, or Claude Code does not pass its questions on.
+A card that cannot be sent is tried again every few seconds, and `diag.log` on the holding session says why.
+If the session that holds the connection runs a version before 0.37.0, the others cannot send their questions through it; their `status` tool says so. Restart that session first.
+
+A question waits 3 seconds before it is sent.
+If it is answered in that time, by a hook or in the terminal, no card is sent.
 Set `WHATSAPP_PERMISSION_HOLD_MS` to change the wait (0 sends at once, as before 0.35.2).
+
+The card calls a session by `WHATSAPP_SESSION_NAME`, else its Claude Code agent, else the folder it works in.
+Set `WHATSAPP_SESSION_LABEL` in one session's own environment to call it something else there; unlike the name, it changes nothing about who is handed your own chat.
+
+### Contact cards, places, polls and the rest
+
+A contact card arrives as its name and number, a location as its name and coordinates, a poll as its question and choices.
+A message of a kind the plugin has no reader for arrives as a line that says which kind it is, so you know to look at the phone.
 
 ## Access control
 

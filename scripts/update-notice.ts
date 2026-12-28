@@ -57,6 +57,16 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.37.0",
+      notes: [
+        "Permission questions of every session reach your own chat, not only the connected one's.",
+        "The card says which session asks, for whom, and is settled when you answer on the Mac.",
+        "Write to a session that waits for an answer and the plugin tells you so.",
+        "Contact cards arrive as name and number; kinds it cannot read are named, not dropped.",
+        "Restart the session that holds the connection first, then the others.",
+      ],
+    },
+    {
       version: "0.36.0",
       notes: [
         "One WhatsApp group can belong to one session (WHATSAPP_ROUTES_FILE, see ACCESS.md).",

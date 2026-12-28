@@ -23,7 +23,21 @@ export type IpcMessage =
   // routes files this connection is held to. A type of its own, not a notify:
   // an older secondary skips a type it does not know, and passes every notify
   // on to its MCP client.
-  | { type: "routes"; files: unknown };
+  | { type: "routes"; files: unknown }
+  // Permission questions (0.37.0). Types of their own for the same reason.
+  // primary -> secondary, before the hello ack: this primary takes them.
+  | { type: "takes-questions" }
+  // secondary -> primary: this session's Claude asks; `cards` when an earlier
+  // connection already sent some. Then: it is over, answered on the Mac.
+  | { type: "ask"; question: unknown; name: unknown; cards?: unknown }
+  | { type: "settled"; id: unknown; outcome: unknown }
+  // secondary -> primary: the owner's message found this session standing
+  // still on a question of Claude's own, which no channel can answer.
+  | { type: "held"; session: unknown; question: unknown }
+  // primary -> the one secondary that asked: the card that went out, and the
+  // owner's answer.
+  | { type: "card"; id: unknown; card: unknown }
+  | { type: "verdict"; id: unknown; behavior: unknown };
 
 // Windows named pipes live in a fixed, flat namespace (\\.\pipe\<name>), not
 // an arbitrary filesystem path - unlike Unix domain sockets, which can just
@@ -53,7 +67,19 @@ export function encode(msg: IpcMessage): string {
   return JSON.stringify(msg) + "\n";
 }
 
-const IPC_TYPES = new Set(["hello", "call", "result", "notify", "routes"]);
+const IPC_TYPES = new Set([
+  "hello",
+  "call",
+  "result",
+  "notify",
+  "routes",
+  "takes-questions",
+  "ask",
+  "settled",
+  "held",
+  "card",
+  "verdict",
+]);
 
 function isIpcMessage(v: unknown): v is IpcMessage {
   return (

@@ -53,6 +53,7 @@ import { appendFileSync } from "node:fs";
 const real = await import(${JSON.stringify(BAILEYS)});
 const SENT = process.env.FAKE_WA_SENT;
 let current;
+let refused = 0;
 let n = 0;
 function makeFakeSocket() {
   const listeners = new Map();
@@ -69,6 +70,9 @@ function makeFakeSocket() {
     resyncAppState: undefined,
     async sendMessage(jid, content, options = {}) {
       const id = options?.messageId ?? "FAKESENT" + ++n;
+      // "[refuse N]" in the text: the first N tries fail, like a dropped line.
+      const refuse = "text" in content && Number(/\\[refuse (\\d+)\\]/.exec(content.text)?.[1]);
+      if (refuse && ++refused <= refuse) throw new Error("Connection Closed");
       const message = "text" in content
         ? { conversation: content.text }
         : "react" in content
@@ -92,7 +96,7 @@ function makeFakeSocket() {
         }
         media = { kind, bytes, head, streamed: !Buffer.isBuffer(from), fileName: content.fileName, mimetype: content.mimetype };
       }
-      appendFileSync(SENT, JSON.stringify({ jid, id, ...(options?.quoted ? { quoted: options.quoted.key?.id } : {}), content: "text" in content ? { text: content.text } : "react" in content ? { react: content.react.text, to: content.react.key?.id } : { other: true, ...(media ? { media } : {}) } }) + "\\n");
+      appendFileSync(SENT, JSON.stringify({ jid, id, ...(options?.quoted ? { quoted: options.quoted.key?.id } : {}), content: "text" in content ? { text: content.text, ...(content.edit ? { edit: content.edit.id } : {}) } : "react" in content ? { react: content.react.text, to: content.react.key?.id } : { other: true, ...(media ? { media } : {}) } }) + "\\n");
       // "[early echo]" in the text: the echo is handled before sendMessage
       // even returns, the extreme of the ordering above. Only an id recorded
       // before the send can recognise it.
@@ -159,6 +163,7 @@ Bun.serve({
     // Baileys' own reviver: a poll vote's sealed bytes have to arrive as bytes.
     const body = JSON.parse(await req.text(), real.BufferJSON.reviver);
     if (url.pathname === "/open") current.ev.emit("connection.update", { connection: "open" });
+    if (url.pathname === "/close") current.ev.emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 408 } } } });
     if (url.pathname === "/upsert") current.ev.emit("messages.upsert", body);
     if (url.pathname === "/reaction") current.ev.emit("messages.reaction", body);
     return new Response("ok");

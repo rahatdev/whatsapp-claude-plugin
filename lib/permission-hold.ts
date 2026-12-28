@@ -13,6 +13,9 @@
 //
 // A request nobody approves is still always relayed, only that much later.
 
+import { previewArgs } from "./permission-card";
+import { sameCall } from "./transcript";
+
 /** How long a request waits before it is relayed. */
 export const DEFAULT_PERMISSION_HOLD_MS = 3000;
 
@@ -41,10 +44,15 @@ export function callMatchesRequest(
   requestChatId: string | undefined,
   toolName: string,
   args: unknown,
+  requestPreview = "",
 ): boolean {
   if (requestTool !== toolName && !requestTool.endsWith(`__${toolName}`)) {
     return false;
   }
+  // The whole call is shown: then it has to be that call, not another one to
+  // the same chat, or a question still open would be dropped as answered.
+  if (previewArgs(requestPreview))
+    return sameCall(requestPreview, (args ?? {}) as Record<string, unknown>);
   if (requestChatId === undefined) return true;
   const chat = (args as { chat_id?: unknown } | null | undefined)?.chat_id;
   return typeof chat === "string" && chat === requestChatId;
@@ -54,6 +62,7 @@ type Held = {
   requestId: string;
   tool: string;
   chatId: string | undefined;
+  preview: string;
   timer: ReturnType<typeof setTimeout>;
 };
 
@@ -78,6 +87,7 @@ export class PermissionHold {
       requestId,
       tool,
       chatId: previewChatId(inputPreview),
+      preview: inputPreview,
       timer: setTimeout(() => {
         this.held = this.held.filter((h) => h !== entry);
         send();
@@ -90,7 +100,7 @@ export class PermissionHold {
    *  answers. Returns that request's id, or undefined when none matched. */
   toolRan(toolName: string, args: unknown): string | undefined {
     const i = this.held.findIndex((h) =>
-      callMatchesRequest(h.tool, h.chatId, toolName, args),
+      callMatchesRequest(h.tool, h.chatId, toolName, args, h.preview),
     );
     if (i < 0) return undefined;
     const [entry] = this.held.splice(i, 1);

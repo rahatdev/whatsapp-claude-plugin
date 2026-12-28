@@ -57,6 +57,9 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  fstatSync,
+  openSync,
+  readSync,
 } from "fs";
 import { homedir } from "os";
 import { join, extname, sep, basename, resolve } from "path";
@@ -128,7 +131,22 @@ import {
   processStartTime,
 } from "./lib/start-time";
 import { logContainsId } from "./lib/message-log-probe";
+import { describeOther } from "./lib/other-content";
 import { ownerStamp, parsePermissionReply } from "./lib/owner";
+import {
+  askedChat,
+  cardText,
+  closedText,
+  oneLine as cardLine,
+  quoted,
+  type Question,
+} from "./lib/permission-card";
+import {
+  type Card,
+  type Open,
+  PermissionDesk,
+  reactionAnswer,
+} from "./lib/permission-desk";
 import {
   type AgedOut,
   agedOutKey,
@@ -174,6 +192,13 @@ import {
 import { ackStatusStanzas } from "./lib/status-ack";
 import { PermissionHold, permissionHoldMs } from "./lib/permission-hold";
 import {
+  findCall,
+  openOwnQuestion,
+  type Outcome,
+  readTranscript,
+  sameCall,
+} from "./lib/transcript";
+import {
   contactName,
   hasSavedName,
   mergeContact,
@@ -192,6 +217,7 @@ import {
 import {
   encode,
   IPC_HELLO_ID,
+  type IpcMessage,
   ipcSocketPath,
   isStaleSocket,
   LineBuffer,
@@ -312,6 +338,13 @@ const AUTO_NOTIFY = process.env.WHATSAPP_QUIET !== "1";
 // it holds whichever process is primary.
 const SELF_CHAT_HANDLER = selfChatHandler(process.env);
 const SESSION_NAME = sessionName(process.env);
+// What a permission card calls this session. The folder it works in when it
+// has no name: two unnamed sessions are otherwise the same on the phone.
+const SESSION_LABEL =
+  process.env.WHATSAPP_SESSION_LABEL?.trim() ||
+  SESSION_NAME ||
+  basename(process.env.CLAUDE_PROJECT_DIR || process.cwd()) ||
+  "a Claude session";
 // Opt-in directory allowlist for outbound attachments (see assertSendable).
 // Unset (null) keeps the default: any readable file outside the blocked paths.
 const ATTACH_DIRS =
@@ -730,6 +763,7 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
   socket.on("close", () => {
     secondarySockets.delete(socket);
     if (routesNamedBy.delete(socket)) forgetStrayRoutes();
+    setTimeout(() => closeQuestionsOf(socket), ASKER_RETURN_MS).unref();
   });
   socket.on("data", (chunk: string) => {
     if (!authed) {
@@ -750,6 +784,7 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
         // one never sends this (see olderPrimaryRefusal). A version that does
         // not know the frame skips it.
         socket.write(encode({ type: "routes", files: groupRoutes.paths() }));
+        socket.write(encode({ type: "takes-questions" }));
         // Tell the secondary it is safe to start relaying. Without this it
         // cannot distinguish acceptance from a drop() that has not landed yet.
         socket.write(
@@ -772,11 +807,7 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
         // deliberately not the unreplied-suffix wrapper: the secondary adds
         // that itself from the shared message log, and doing it here too
         // would append it twice.
-        void handleToolCall(
-          { params: { name, arguments: args } },
-          seen,
-          caller,
-        )
+        void handleToolCall({ params: { name, arguments: args } }, seen, caller)
           .then((result) => {
             if (!socket.destroyed) {
               socket.write(encode({ type: "result", id, result }));
@@ -796,6 +827,25 @@ function handleIpcConnection(socket: NetSocket, token: string): void {
               }),
             );
           });
+        continue;
+      }
+      if (msg.type === "ask") {
+        const q = asQuestion(msg.question);
+        if (!q) {
+          logDiag(`${LOG_PREFIX}: ipc: ignoring malformed ask\n`);
+          continue;
+        }
+        const name = typeof msg.name === "string" ? msg.name : "";
+        takeQuestion(socket, name, q, msg.cards);
+        continue;
+      }
+      if (msg.type === "settled") {
+        answeredOnMac(socket, String(msg.id), msg.outcome);
+        continue;
+      }
+      if (msg.type === "held") {
+        if (typeof msg.session === "string" && typeof msg.question === "string")
+          tellHeld(socket, msg.session, msg.question);
         continue;
       }
       // A secondary is never expected to send `notify` (that's primary ->
@@ -895,6 +945,7 @@ function handOut(
         logDiag(`${LOG_PREFIX}: failed to deliver ${what} to Claude: ${err}\n`);
       });
   if (mine) noteFor(seenBy, SESSION_ID, [id]);
+  if (mine) checkOwnQuestion(params);
   if (!everyone && !tied) return mine;
   const frame = encode({ type: "notify", method: CHANNEL_METHOD, params });
   let handed = false;
@@ -1144,6 +1195,10 @@ type IpcRelay = {
   // Whether the primary is a version that keeps a tied group from the wrong
   // sessions. False: it answers every call with every group's messages.
   holdsRoutes(): boolean;
+  // Whether it takes permission questions to the phone (0.37.0). An older one
+  // skips the frame without a word, so this is asked first.
+  takesQuestions(): boolean;
+  send(msg: IpcMessage): void;
 };
 
 const IPC_CLOSED_MSG = "primary connection closed";
@@ -1173,6 +1228,7 @@ function emitRelayed(method: string, params: Record<string, unknown>): void {
     groupRoutes.now().heldFrom(chat, SESSION_ID) !== null
   )
     return;
+  checkOwnQuestion(params);
   void mcp.notification({ method, params }).catch((err) => {
     logDiag(`${LOG_PREFIX}: ipc: failed to re-emit notification: ${err}\n`);
   });
@@ -1229,6 +1285,7 @@ function connectToPrimary(
     // `live` is set true in exactly one place — the hello-ack branch below.
     let live = false;
     let primaryHoldsRoutes = false;
+    let primaryTakesQuestions = false;
     const lost = () => {
       if (notifiedClose) return;
       notifiedClose = true;
@@ -1312,6 +1369,20 @@ function connectToPrimary(
           }
           continue;
         }
+        if (msg.type === "takes-questions") {
+          primaryTakesQuestions = true;
+          continue;
+        }
+        if (msg.type === "card") {
+          const card = asCards([msg.card])[0];
+          if (card) asked.get(String(msg.id))?.cards.push(card);
+          continue;
+        }
+        if (msg.type === "verdict") {
+          if (msg.behavior === "allow" || msg.behavior === "deny")
+            passVerdict(String(msg.id), msg.behavior);
+          continue;
+        }
         if (msg.type !== "result") continue;
         if (msg.id === IPC_HELLO_ID) {
           if (settled) continue;
@@ -1343,6 +1414,10 @@ function connectToPrimary(
         s.destroy();
       },
       holdsRoutes: () => primaryHoldsRoutes,
+      takesQuestions: () => primaryTakesQuestions,
+      send(msg) {
+        if (!s.destroyed) s.write(encode(msg));
+      },
     };
   });
 }
@@ -1416,6 +1491,7 @@ function queueReconnect(gen: number): void {
     ipcRelay = relay;
     retrying = false;
     writeRoleFile("secondary");
+    passOnAll();
   }, RECONNECT_INTERVAL_MS).unref();
 }
 
@@ -1506,6 +1582,7 @@ async function becomePrimary(): Promise<void> {
     );
   setInterval(pruneMessageLog, 60 * 60 * 1000).unref();
   setInterval(tellWhatWaits, WAITING_TICK_MS).unref();
+  setInterval(sendWaitingCards, CARD_RETRY_MS).unref();
   // A promoted secondary loaded sent.jsonl at ITS boot; the primary it is
   // replacing kept appending since. Re-read (pruneMessageLog -> pruneSentLog)
   // before the socket opens, or its replayed sends read as hand replies.
@@ -1517,6 +1594,8 @@ async function becomePrimary(): Promise<void> {
   if (groupRoutes.now().unreadable)
     for (const m of getUnreplied())
       if (m.chat_id.endsWith("@g.us")) handedToNobody.add(m.id);
+  // This session's own questions are now its own to send.
+  passOnAll();
   await startIpcListener();
   setTimeout(() => {
     everybodyIsBack = true;
@@ -3552,6 +3631,9 @@ function mimeToExt(mime: string | null | undefined): string {
 // ─── MCP Server ────────────────────────────────────────────────────────
 
 let sock: WASocket | CloudApiSocket | null = null;
+// Whether `sock` can send. Baileys has one from the moment it starts dialling,
+// and a send before "open" waits for an answer that never comes.
+let linkOpen = false;
 let ownJid = "";
 
 // "typing…" while the agent works on a chat, kept up until it replies there
@@ -3657,6 +3739,12 @@ const mcp = new Server(
  *  than failing closed and silently swallowing permission requests. */
 let warnedStaleOwner = "";
 function permissionTarget(access: Access): string | undefined {
+  const target = storedTarget(access);
+  // NEVER A GROUP, not even one put down as the owner by hand: everybody in
+  // it would read the question, and nobody in it may answer.
+  return target?.endsWith("@g.us") ? ownJid || undefined : target;
+}
+function storedTarget(access: Access): string | undefined {
   const stored = access.owner;
   // A business number is not the human approver. Cloud requires an explicit,
   // still-allowlisted owner; never select the first customer or self-chat.
@@ -3720,67 +3808,613 @@ function permissionTarget(access: Access): string | undefined {
   return access.allowFrom[0];
 }
 
-// Permission relay — forward to the owner's DM only.
-// Track permission request message IDs for emoji-based approval.
-// chatId is the jid the request was actually DELIVERED to (permissionTarget).
-// Approving a tool call is the most privileged thing this channel can do, so
-// it is bound to that one chat: an approval arriving from any other chat — a
-// group the owner also allowlisted, a second contact — is not an approval, it
-// is someone answering a question they were never asked.
-const permissionMessageMap = new Map<
-  string,
-  { requestId: string; chatId: string }
->(); // messageId → the request and who was asked
+// ─── Permission questions ──────────────────────────────────────────────
+//
+// Every session's questions go to the owner's own chat, whether or not that
+// session holds the connection. Two halves:
+//  - THE ASKER (every session): hears the question from its own Claude Code,
+//    passes it on, hands Claude Code the answer, and watches for an answer
+//    given on the Mac instead.
+//  - THE DESK (the primary): sends the card and takes the owner's answer back
+//    to the session that asked, and to no other.
+//
+// Only the owner's own chat answers (permissionTarget). Approving a call is
+// the most privileged thing this channel does, so an answer from any other
+// chat, from a group, or from this server itself is no answer.
+
+// Null is this process's own session; a socket is a secondary's.
+type Origin = NetSocket | null;
+const desk = new PermissionDesk<Origin>();
+
+// How often an unsent card is tried again.
+const CARD_RETRY_MS = 5000;
+const CARD_SEND_TIMEOUT_MS = 15_000;
+// How long a session that dropped its connection has to come back. It tries
+// every RECONNECT_INTERVAL_MS.
+const ASKER_RETURN_MS = 15_000;
+// WhatsApp refuses an edit after 15 minutes.
+const EDIT_WINDOW_MS = 14 * 60_000;
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null;
+
+function asQuestion(v: unknown): Question | null {
+  if (!isRecord(v)) return null;
+  const { id, session, tool, description, preview } = v;
+  if (
+    typeof id !== "string" ||
+    typeof session !== "string" ||
+    typeof tool !== "string" ||
+    typeof description !== "string" ||
+    typeof preview !== "string"
+  )
+    return null;
+  return { id, session, tool, description, preview };
+}
+
+function asCards(v: unknown): (Card & { at: number })[] {
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((c) =>
+    isRecord(c) &&
+    typeof c.id === "string" &&
+    typeof c.chat === "string" &&
+    typeof c.at === "number"
+      ? [{ id: c.id, chat: c.chat, at: c.at }]
+      : [],
+  );
+}
+
+// ── The desk ──
+
+/** A session asks. `cards` are those an earlier holder of the connection sent
+ *  for it: still on the phone, so they are answered here from now on. Only
+ *  ones this server's sends log knows, in the chat that may answer. */
+function takeQuestion(
+  origin: Origin,
+  name: string,
+  q: Question,
+  cards: unknown,
+): void {
+  const target = permissionTarget(loadAccess());
+  const known = asCards(cards).filter(
+    (c) => wasSentByServer(c.id) && !!target && isAllowedJid(c.chat, [target]),
+  );
+  const entry = desk.add(origin, name, q, known, (o) => o?.destroyed === true);
+  logDiag(
+    `${LOG_PREFIX}: permission_request ${q.id} from ${origin ? "another session" : "this session"} ("${cardLine(q.session)}", ${cardLine(q.tool)})${known.length ? ", card already sent" : ""}\n`,
+  );
+  if (entry.cards.length === 0) void sendCard(entry);
+}
+
+/** Who a call would write to: the name the owner knows and the number, or the
+ *  group. The number is always there, since a name can be the contact's own. */
+async function recipient(q: Question): Promise<string | undefined> {
+  const chat = askedChat(q);
+  if (!chat) return undefined;
+  if (chat.endsWith("@g.us")) {
+    const name = await resolveGroupName(chat);
+    return name === chat ? `a group (${chat})` : `the group "${name}"`;
+  }
+  if (isOwnSelfChat(chat)) return "you";
+  const phone = resolveToPhone(jidNormalizedUser(chat));
+  const number = isLidUser(phone) ? phone : `+${phone.split("@")[0]}`;
+  const entry = contactsMap[contactKey(chat)];
+  if (entry?.name) return `${entry.name} (${number})`;
+  if (entry?.notify) return `${number}, who goes by "${entry.notify}"`;
+  return `${number}, not in your contacts`;
+}
+
+/** Sends the card, or says once in the log why it cannot be sent. What was not
+ *  sent stays on the desk and is tried again (sendWaitingCards). `lead` goes
+ *  above a card that is sent a second time. */
+async function sendCard(entry: Open<Origin>, lead?: string): Promise<void> {
+  if (entry.sending || !desk.isOpen(entry)) return;
+  const trouble = (why: string) => {
+    if (entry.trouble === why) return;
+    entry.trouble = why;
+    logDiag(
+      `${LOG_PREFIX}: permission_request ${entry.q.id} not sent: ${why}\n`,
+    );
+  };
+  // Fail closed, but SAY SO: permissionTarget returns nothing when the stored
+  // owner was revoked and the linked account is not known yet, or when the
+  // allowlist is empty.
+  const chat = permissionTarget(loadAccess());
+  if (!chat)
+    return trouble(
+      "no recipient (owner revoked and not connected yet, or empty allowlist)",
+    );
+  if (!sock || !linkOpen) return trouble("WhatsApp is not connected");
+  entry.sending = true;
+  try {
+    entry.to = await recipient(entry.q);
+    if (!desk.isOpen(entry)) return;
+    const text = cardText(entry.q, entry.to);
+    // sendTracked: in the note-to-self setup this lands in the owner's own
+    // chat, where an echo not recognised as ours would reach Claude as the
+    // owner's message.
+    const sending = sendTracked(chat, {
+      text: lead ? `${lead}\n\n${text}` : text,
+    }).then((sent) => {
+      if (!sent?.key?.id) return;
+      // No expiry: Claude Code waits on a question for as long as it takes.
+      const card = { id: sent.key.id, chat, at: Date.now() };
+      entry.cards.push(card);
+      entry.origin?.write(encode({ type: "card", id: entry.q.id, card }));
+      logDiag(
+        `${LOG_PREFIX}: permission_request ${entry.q.id} sent to ${maskJid(chat)}\n`,
+      );
+      // Answered while it was on its way.
+      if (!desk.isOpen(entry)) void redraw([card], entry, "Already answered");
+    });
+    await withTimeout(sending, CARD_SEND_TIMEOUT_MS, "sending the card");
+    entry.trouble = undefined;
+  } catch (e) {
+    trouble(`sending to ${maskJid(chat)} failed: ${e}`);
+  } finally {
+    entry.sending = false;
+  }
+}
+
+function sendWaitingCards(): void {
+  for (const entry of desk.all())
+    if (entry.cards.length === 0) void sendCard(entry);
+}
+
+const at = (ms: number) =>
+  new Date(ms).toLocaleTimeString("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+// A second card for one question: not sooner than this after the last.
+const REMIND_AFTER_MS = 60_000;
+const REMIND_AGAIN_MS = 5 * 60_000;
+// When the owner last wrote in their own chat, for tellHeld.
+let ownerWroteAt = 0;
+
+/** The owner writes to a session that stands still on a question. It cannot
+ *  read them until that is answered, and no model runs to say so: this does,
+ *  by sending the question again. */
+function remindOwner(chatId: string): void {
+  const target = permissionTarget(loadAccess());
+  if (!target || !isAllowedJid(chatId, [target])) return;
+  ownerWroteAt = Date.now();
+  for (const entry of desk.all()) {
+    // With one session named for that chat, only that one was written to.
+    if (
+      SELF_CHAT_HANDLER &&
+      isOwnSelfChat(chatId) &&
+      entry.name !== SELF_CHAT_HANDLER
+    )
+      continue;
+    const last = entry.cards.at(-1)?.at;
+    if (last !== undefined) {
+      if (Date.now() - last < REMIND_AFTER_MS) continue;
+      if (Date.now() - entry.remindedAt < REMIND_AGAIN_MS) continue;
+    }
+    entry.remindedAt = Date.now();
+    void sendCard(
+      entry,
+      `⏳ *${cardLine(entry.q.session, 60)}* asked this${last === undefined ? "" : ` at ${at(entry.cards[0]!.at)}`} and I have seen no answer. Until there is one it cannot read what you write.`,
+    );
+  }
+}
+
+const heldToldAt = new Map<string, number>();
+/** A session found itself standing still on a question of Claude's own when
+ *  the owner wrote to it. Claude Code offers no way to answer those from a
+ *  channel, so this only says so. Never on a session's word alone: it takes a
+ *  message of the owner's just before. */
+function tellHeld(origin: Origin, session: string, question: string): void {
+  if (Date.now() - ownerWroteAt > 60_000 || !sock || !linkOpen) return;
+  const key = `${origin ? (secondarySockets.get(origin) ?? "") : SESSION_ID}/${session}`;
+  if (Date.now() - (heldToldAt.get(key) ?? 0) < REMIND_AGAIN_MS) return;
+  const chat = permissionTarget(loadAccess());
+  if (!chat) return;
+  heldToldAt.set(key, Date.now());
+  sendTracked(chat, {
+    text: `⏳ *${cardLine(session, 60)}* cannot read what you write yet. It waits for an answer that can only be given on the Mac:\n\n${quoted([...question].slice(0, 1500).join(""))}`,
+  }).catch((e) =>
+    logDiag(`${LOG_PREFIX}: could not say a session is held: ${e}\n`),
+  );
+}
+
+/** Rewrites cards so their buttons are gone. One too old to edit gets a line
+ *  below it instead. */
+async function redraw(
+  cards: readonly (Card & { at: number })[],
+  entry: Open<Origin>,
+  how: string,
+  // Whether it is worth a message where the card cannot be edited. Not for the
+  // owner's own answer: they know what they did.
+  news = true,
+): Promise<void> {
+  const target = permissionTarget(loadAccess());
+  for (const card of cards) {
+    // Nothing more goes to a chat that is no longer the owner's.
+    if (!sock || !target || !isAllowedJid(card.chat, [target])) return;
+    const key = { remoteJid: card.chat, fromMe: true, id: card.id };
+    const text = closedText(entry.q, how, entry.to);
+    const editable =
+      !(sock instanceof CloudApiSocket) &&
+      Date.now() - card.at < EDIT_WINDOW_MS;
+    if (!editable && !news) continue;
+    await sendTracked(
+      card.chat,
+      editable ? { text, edit: key } : { text },
+    ).catch((e) =>
+      logDiag(
+        `${LOG_PREFIX}: permission card ${entry.q.id} not updated: ${e}\n`,
+      ),
+    );
+    if (!editable) return; // said once is enough
+  }
+}
+
+function questionOver(entry: Open<Origin>, how: string, news = true): void {
+  desk.close(entry, how);
+  logDiag(`${LOG_PREFIX}: permission ${entry.q.id}: ${how}\n`);
+  void redraw(entry.cards, entry, how, news);
+}
+
+/** A session says that its question was answered on the Mac. */
+function answeredOnMac(origin: Origin, id: string, outcome: unknown): void {
+  const entry = desk.from(origin, id);
+  if (entry) return questionOver(entry, macAnswer(outcome));
+  // Closed already by an answer from here that came too late to count (see
+  // passVerdict): the card must not go on saying that it did.
+  const late = desk.closedFrom(origin, id);
+  if (!late) return;
+  late.how = `⚠️ *Your answer came too late*. ${macAnswer(outcome)}`;
+  logDiag(`${LOG_PREFIX}: permission ${id}: ${late.how}\n`);
+  void redraw(late.cards, late, late.how);
+}
+
+const macAnswer = (outcome: unknown): string =>
+  outcome === "allowed"
+    ? "☑️ *Already allowed*, not from this chat"
+    : outcome === "denied"
+      ? "☑️ *Already denied*, not from this chat"
+      : "☑️ *Over*: answered, but not from this chat";
+
+/** A session is gone for good, and its questions with it. */
+function closeQuestionsOf(socket: NetSocket): void {
+  for (const entry of desk.all().filter((e) => e.origin === socket))
+    questionOver(entry, "⚪ *Over*: that session closed or restarted");
+}
+
+/** Whether an answer from this chat counts for these cards: they are in it, and
+ *  it is the owner's chat NOW. The owner may have been changed or taken off
+ *  the allowlist since the card went out. Never a group: its members are not
+ *  the owner. isAllowedJid, not ===, because the same person reaches us as
+ *  @lid or as a phone jid depending on the path. */
+function mayAnswer(chatId: string, cards: readonly Card[]): boolean {
+  const target = permissionTarget(loadAccess());
+  return (
+    !!target &&
+    !chatId.endsWith("@g.us") &&
+    isAllowedJid(chatId, [target]) &&
+    cards.some((c) => isAllowedJid(chatId, [c.chat]))
+  );
+}
+
+/** The owner answered. Goes to the session that asked and nowhere else. */
+function answerQuestion(
+  entry: Open<Origin>,
+  behavior: "allow" | "deny",
+  chatId: string,
+): boolean {
+  if (entry.origin === null) passVerdict(entry.q.id, behavior);
+  else if (entry.origin.destroyed) {
+    say(
+      chatId,
+      `*${cardLine(entry.q.session, 60)}* is out of reach for a moment, so nothing was passed on. Answer again in half a minute, or on the Mac.`,
+    );
+    return false;
+  } else
+    entry.origin.write(encode({ type: "verdict", id: entry.q.id, behavior }));
+  questionOver(
+    entry,
+    behavior === "allow"
+      ? "✅ *Allowed* from this chat"
+      : "❌ *Denied* from this chat",
+    false,
+  );
+  return true;
+}
+
+function say(chatId: string, text: string): void {
+  if (!sock) return;
+  sendTracked(chatId, { text }).catch((e) =>
+    logDiag(`${LOG_PREFIX}: could not answer the owner: ${e}\n`),
+  );
+}
+
+// ── The asker ──
+
+type Asked = Question & {
+  /** When Claude Code asked. */
+  at: number;
+  /** Past the hold: on the desk, or to be put there. */
+  passedOn: boolean;
+  cards: (Card & { at: number })[];
+  /** The call it is about, once found in the transcript. */
+  callId?: string;
+  file?: string;
+  /** What became of it, when no terminal held the connection to be told. */
+  outcome?: Outcome;
+  /** How far each transcript has been read: up to its last whole line. */
+  read: Map<string, number>;
+};
+const asked = new Map<string, Asked>();
+// Answered from the phone, and watched until the call's own result shows
+// whether that answer was in time: one given on the Mac a moment before wins,
+// and Claude Code drops ours without a word.
+const VERDICT_WATCH_MS = 60 * 60_000;
+const verdicts = new Map<string, { q: Asked; allow: boolean; at: number }>();
+
+function passOn(q: Asked): void {
+  q.passedOn = true;
+  const { id, session, tool, description, preview } = q;
+  const question = { id, session, tool, description, preview };
+  if (isPrimary) takeQuestion(null, SESSION_NAME, question, q.cards);
+  else if (ipcRelay?.takesQuestions())
+    ipcRelay.send({
+      type: "ask",
+      question,
+      name: SESSION_NAME,
+      cards: q.cards,
+    });
+  // No primary right now: passOnAll does it when there is one. An older one
+  // cannot take it at all; the status tool says so (olderPrimaryNote).
+  else
+    logDiag(
+      `${LOG_PREFIX}: permission_request ${id} not sent: ${ipcRelay ? olderPrimaryNote() : "no terminal holds the WhatsApp connection"}\n`,
+    );
+}
+
+/** After the connection moved: every open question again, with its cards. */
+function passOnAll(): void {
+  for (const q of [...asked.values()]) {
+    if (!q.passedOn) continue;
+    passOn(q);
+    if (q.outcome) settle(q, q.outcome);
+  }
+}
+
+const olderPrimaryNote = () =>
+  "Permission questions of this session do NOT reach the phone: the session that holds the WhatsApp connection runs an older version of this plugin. Restart that session first, then this one.";
+
+/** The owner's answer, for this session's Claude Code. Only to a question it
+ *  asked and that is still open. */
+function passVerdict(id: string, behavior: "allow" | "deny"): void {
+  const q = asked.get(id);
+  if (!q || q.outcome) return;
+  asked.delete(id);
+  verdicts.set(id, { q, allow: behavior === "allow", at: Date.now() });
+  void mcp
+    .notification({
+      method: "notifications/claude/channel/permission",
+      params: { request_id: id, behavior },
+    })
+    .catch((e) =>
+      logDiag(`${LOG_PREFIX}: permission ${id} not handed over: ${e}\n`),
+    );
+}
+
+/** Answered on the Mac, or by a hook. */
+function settle(q: Asked, outcome: Outcome): void {
+  if (!isPrimary && !ipcRelay && q.passedOn) {
+    q.outcome = outcome; // for passOnAll
+    return;
+  }
+  if (asked.delete(q.id) && q.passedOn) tellDesk(q.id, outcome);
+}
+
+function tellDesk(id: string, outcome: Outcome): void {
+  if (isPrimary) answeredOnMac(null, id, outcome);
+  else ipcRelay?.send({ type: "settled", id, outcome });
+}
+
+// Claude Code keeps a session's transcript in its config folder, under a name
+// made from the project folder. Looked up by the session's id, which it gives
+// every server it starts, so that name need not be guessed.
+let transcriptDir = "";
+const CLAUDE_SESSION = process.env.CLAUDE_CODE_SESSION_ID ?? "";
+function ownTranscript(): string | null {
+  if (!/^[\w-]+$/.test(CLAUDE_SESSION)) return null;
+  const file = `${CLAUDE_SESSION}.jsonl`;
+  if (!transcriptDir) {
+    const root = join(
+      process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"),
+      "projects",
+    );
+    try {
+      const dir = readdirSync(root).find((d) =>
+        existsSync(join(root, d, file)),
+      );
+      if (!dir) return null;
+      transcriptDir = join(root, dir);
+    } catch {
+      return null;
+    }
+  }
+  return join(transcriptDir, file);
+}
+
+/** Where this session's call may be written: its own transcript, its
+ *  subagents', then the folder's other recent ones, for a session that was
+ *  given a new id since (/clear). */
+function transcripts(since: number): string[] {
+  const own = ownTranscript();
+  if (!own) return [];
+  const recent = (file: string) => {
+    try {
+      return statSync(file).mtimeMs >= since - 60_000;
+    } catch {
+      return false;
+    }
+  };
+  const inside = (dir: string, deep: boolean) => {
+    try {
+      return readdirSync(dir, { recursive: deep })
+        .map((name) => join(dir, String(name)))
+        .filter((f) => f.endsWith(".jsonl") && f !== own && recent(f));
+    } catch {
+      return [];
+    }
+  };
+  return [
+    own,
+    ...inside(join(transcriptDir, CLAUDE_SESSION, "subagents"), true),
+    ...inside(transcriptDir, false),
+  ];
+}
+
+/** A file's whole lines from byte `from` on, or its last part when that is a
+ *  lot, and where they end. Counted in bytes: cutting text could split a
+ *  character and lose count. */
+const TRANSCRIPT_TAIL = 4 * 1024 * 1024;
+function readLinesFrom(
+  file: string,
+  from: number,
+): { text: string; end: number } {
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    const size = fstatSync(fd).size;
+    const start = Math.max(from, size - TRANSCRIPT_TAIL);
+    if (size <= start) return { text: "", end: from };
+    const buf = Buffer.alloc(size - start);
+    const got = buf.subarray(0, readSync(fd, buf, 0, buf.length, start));
+    const whole = got.lastIndexOf(10) + 1;
+    return { text: got.toString("utf8", 0, whole), end: start + whole };
+  } catch {
+    return { text: "", end: from };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** What became of the call a question is about, if anything did yet. The call
+ *  is written before its question opens as a rule, but not always (seen on
+ *  2.1.358), so this goes on looking for as long as it is asked, at what is
+ *  new. */
+function readOutcome(q: Asked): Outcome | undefined {
+  for (const file of q.file ? [q.file] : transcripts(q.at)) {
+    const { text, end } = readLinesFrom(file, q.read.get(file) ?? 0);
+    q.read.set(file, end);
+    if (!text) continue;
+    if (q.callId !== undefined)
+      return readTranscript(text).results.get(q.callId)?.outcome;
+    const taken = new Set(
+      [...asked.values()].flatMap((o) => (o.callId ? [o.callId] : [])),
+    );
+    const call = findCall(text, q, taken);
+    if (!call) continue;
+    q.callId = call.id;
+    q.file = file;
+    return call.outcome;
+  }
+  return undefined;
+}
+
+function look(q: Asked): void {
+  const outcome = q.outcome ? undefined : readOutcome(q);
+  if (outcome) settle(q, outcome);
+}
+
+setInterval(() => {
+  for (const q of [...asked.values()]) look(q);
+  for (const [id, { q, allow, at }] of verdicts) {
+    const outcome = readOutcome(q);
+    if (!outcome && Date.now() - at < VERDICT_WATCH_MS) continue;
+    verdicts.delete(id);
+    // "over" is a call that ran and failed, or one Claude Code cut off: only
+    // a refusal after a yes, or a run after a no, says ours came too late.
+    if (outcome && (allow ? outcome === "denied" : outcome === "allowed"))
+      tellDesk(id, outcome);
+  }
+}, 1000).unref();
+
+/** A call reached this server: it was allowed, whatever the transcript says
+ *  about it yet. */
+function callArrived(name: string, args: unknown, callId: unknown): void {
+  for (const q of asked.values()) {
+    if (q.outcome) continue;
+    const same = q.callId
+      ? q.callId === callId
+      : (q.tool === name || q.tool.endsWith(`__${name}`)) &&
+        sameCall(q.preview, (args ?? {}) as Record<string, unknown>);
+    if (same) return settle(q, "allowed");
+  }
+}
+
+/** The owner's message was just handed to this session. When it stands still
+ *  on a question of Claude's own, they are told, since it will not be read. */
+function checkOwnQuestion(params: Record<string, unknown>): void {
+  const meta = params.meta as Record<string, unknown> | undefined;
+  const target = permissionTarget(loadAccess());
+  if (
+    meta?.self_chat !== "true" &&
+    !(target && isAllowedJid(String(meta?.chat_id ?? ""), [target]))
+  )
+    return;
+  setTimeout(() => {
+    const file = ownTranscript();
+    const question = file && openOwnQuestion(readLinesFrom(file, 0).text);
+    if (!question) return;
+    if (isPrimary) tellHeld(null, SESSION_LABEL, question);
+    else ipcRelay?.send({ type: "held", session: SESSION_LABEL, question });
+  }, 1500).unref();
+}
 
 // Requests waiting to be relayed (WHATSAPP_PERMISSION_HOLD_MS, default 3s).
 const permissionHold = new PermissionHold(
   permissionHoldMs(process.env.WHATSAPP_PERMISSION_HOLD_MS),
 );
 
-// Was this request id one we asked about, and did the answer come back from
-// the chat we asked? Claims it if so, so a repeated reply is treated as
-// ordinary chat. An id that matches but arrived from the wrong chat is NOT
-// claimed and NOT deleted — the real owner can still answer it.
-function claimPermission(requestId: string, fromChatId: string): boolean {
-  let found = false;
-  for (const [messageId, entry] of permissionMessageMap) {
-    if (entry.requestId !== requestId) continue;
-    // isAllowedJid, not ===: the same person reaches us as @lid or as a phone
-    // jid depending on the path, and this is the file's one normalizing
-    // comparison. Single-element list, so this is "is fromChatId that chat".
-    if (!isAllowedJid(fromChatId, [entry.chatId])) continue;
-    permissionMessageMap.delete(messageId);
-    found = true;
-  }
-  return found;
-}
-
-// The "yes <id>" half of the approval flow, called from both inbound routes.
-// It has to run for the owner's own fromMe messages too: when the owner IS the
-// linked account the request is delivered to their note-to-self, where every
-// message carries fromMe, and the request text itself still advertises
-// "yes <id> to allow" — so that half did nothing and only the 👍 reaction
-// worked.
+// The typed half of an answer, "yes <id>", called from both inbound routes. It
+// has to run for the owner's own fromMe messages too: when the owner IS the
+// linked account the card is in their note-to-self, where every message
+// carries fromMe.
 //
-// Returns true only when an OUTSTANDING id was claimed from the chat the
-// request was delivered to. Everything else — an unmatched pattern, a stale
-// id, the right id from the wrong chat — returns false and the caller carries
-// on treating the message as ordinary text, because swallowing a real message
-// (sender sees a tick, agent never sees it) is worse than missing an approval.
+// True only when the message was an answer to a question, open or just over,
+// from the chat that question was put to. Everything else (a stale id, the
+// right id from another chat) is ordinary text, because swallowing a real
+// message is worse than missing an answer.
+//
+// `backlog`: typed while this server was offline. A question outlives that
+// when its session does, so it still counts for one that is open, but only
+// when it was typed after the card went out.
 function tryClaimPermissionReply(
   msg: WAMessage,
   chatId: string,
   text: string,
+  backlog: boolean,
 ): boolean {
   const reply = parsePermissionReply(text);
-  // Where groups are tied to sessions, a group never answers one, whatever a
-  // hand-edited owner says: its session acts for everybody in it.
-  if (groupRoutes.active && chatId.endsWith("@g.us")) return false;
-  if (!reply || !claimPermission(reply.requestId, chatId)) return false;
-  void mcp.notification({
-    method: "notifications/claude/channel/permission",
-    params: { request_id: reply.requestId, behavior: reply.behavior },
-  });
+  if (!reply) return false;
+  const typedAt = Number(msg.messageTimestamp ?? 0) * 1000;
+  const open = desk
+    .byId(reply.requestId)
+    .filter((e) => mayAnswer(chatId, e.cards))
+    .filter((e) => !backlog || typedAt >= e.cards[0]!.at - 5000);
+  if (open.length === 0) {
+    const over = desk.closedById(reply.requestId);
+    if (backlog || !over || !mayAnswer(chatId, over.cards)) return false;
+    say(chatId, `Nothing changed. That question was over: ${over.how}`);
+    return true;
+  }
+  if (open.length > 1) {
+    say(
+      chatId,
+      `Two sessions ask under the id ${reply.requestId}, so nothing was passed on. React 👍 or 👎 to the card you mean.`,
+    );
+    return true;
+  }
+  if (!answerQuestion(open[0]!, reply.behavior, chatId)) return true;
   if (sock && msg.key.id) {
     void sendTracked(chatId, {
       react: {
@@ -3790,51 +4424,6 @@ function tryClaimPermissionReply(
     }).catch(() => {});
   }
   return true;
-}
-
-function formatPermissionPreview(
-  tool_name: string,
-  input_preview: string,
-): string {
-  // Smart formatting based on tool type
-  switch (tool_name) {
-    case "Bash":
-    case "bash": {
-      const cmd =
-        input_preview.match(/command["\s:]+(.+)/s)?.[1]?.trim() ??
-        input_preview;
-      return `\`\`\`\n${cmd.slice(0, 500)}\n\`\`\``;
-    }
-    case "Edit":
-    case "edit": {
-      const file = input_preview.match(/file_path["\s:]+([^\n"]+)/)?.[1] ?? "";
-      const old_s =
-        input_preview.match(/old_string["\s:]+(.{0,200})/s)?.[1] ?? "";
-      const new_s =
-        input_preview.match(/new_string["\s:]+(.{0,200})/s)?.[1] ?? "";
-      return `📄 ${file}\n- ${old_s.slice(0, 150)}\n+ ${new_s.slice(0, 150)}`;
-    }
-    case "Read":
-    case "read": {
-      const path =
-        input_preview.match(/file_path["\s:]+([^\n"]+)/)?.[1] ?? input_preview;
-      return `📖 ${path}`;
-    }
-    case "Write":
-    case "write": {
-      const path =
-        input_preview.match(/file_path["\s:]+([^\n"]+)/)?.[1] ?? input_preview;
-      return `✏️ ${path}`;
-    }
-    case "Grep":
-    case "grep": {
-      const pattern =
-        input_preview.match(/pattern["\s:]+([^\n"]+)/)?.[1] ?? input_preview;
-      return `🔍 ${pattern}`;
-    }
-    default:
-      return input_preview.slice(0, 500);
-  }
 }
 
 mcp.setNotificationHandler(
@@ -3849,66 +4438,28 @@ mcp.setNotificationHandler(
   }),
   async ({ params }) => {
     const { request_id, tool_name, description, input_preview } = params;
-    // Held a moment, and dropped if the tool runs meanwhile: then a hook or
+    const q: Asked = {
+      id: request_id,
+      session: SESSION_LABEL,
+      tool: tool_name,
+      description,
+      preview: input_preview,
+      at: Date.now(),
+      passedOn: false,
+      cards: [],
+      read: new Map(),
+    };
+    asked.set(request_id, q);
+    look(q);
+    // Held a moment, and dropped if it is answered meanwhile: then a hook or
     // the terminal approved it, and the card would only be noise. See
-    // lib/permission-hold.ts. Every request still reaches relayPermission
-    // unless its own call ran, so nothing waiting on WhatsApp is lost.
+    // lib/permission-hold.ts. Every other question is passed on.
     permissionHold.hold(request_id, tool_name, input_preview, () => {
-      relayPermission(request_id, tool_name, description, input_preview).catch(
-        (e) => logDiag(`permission_request ${request_id} relay failed: ${e}\n`),
-      );
+      if (asked.has(request_id)) look(q);
+      if (asked.has(request_id)) passOn(q);
     });
   },
 );
-
-async function relayPermission(
-  request_id: string,
-  tool_name: string,
-  description: string,
-  input_preview: string,
-): Promise<void> {
-  const access = loadAccess();
-  const preview = formatPermissionPreview(tool_name, input_preview);
-  const text =
-    `\u{1F510} *Permission request* [${request_id}]\n` +
-    `*${tool_name}*: ${description}\n\n` +
-    `${preview}\n\n` +
-    `👍 react or "yes ${request_id}" to allow\n` +
-    `👎 react or "no ${request_id}" to deny`;
-  const owner = permissionTarget(access);
-  if (sock && owner) {
-    // sendTracked: in the note-to-self setup this lands in the owner's own
-    // chat, where an echo not recognised as ours would reach Claude as the
-    // owner's message.
-    const sent = await sendTracked(owner, { text }).catch((e) => {
-      logDiag(`permission_request send to ${maskJid(owner)} failed: ${e}\n`);
-      return undefined;
-    });
-    if (sent?.key?.id) {
-      // No expiry: Claude Code waits on a permission request indefinitely,
-      // so a "yes <id>" must be honoured whenever it arrives. The entry is
-      // removed when claimed; an unanswered one costs a few bytes.
-      permissionMessageMap.set(sent.key.id, {
-        requestId: request_id,
-        chatId: owner,
-      });
-    }
-  } else {
-    // Fail closed, but SAY SO: permissionTarget returns nothing when the
-    // stored owner was revoked and the linked account is not yet known
-    // (before the first `open`), or when the allowlist is empty. And with
-    // no socket - a secondary terminal, or before the connection opens -
-    // there is nobody to send it through. Silently dropping either leaves
-    // Claude Code waiting on an approval nobody was sent.
-    logDiag(
-      `permission_request ${request_id} not sent: ${
-        owner
-          ? "this terminal has no WhatsApp connection (secondary, or not connected yet) - answer it in the terminal"
-          : "no recipient (owner revoked and not connected yet, or empty allowlist)"
-      }\n`,
-    );
-  }
-}
 
 // ─── Tools ─────────────────────────────────────────────────────────────
 
@@ -3991,12 +4542,11 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () =>
                 files: {
                   type: "array",
                   items: { type: "string" },
-                  description:
-                    `Absolute file paths to attach. Images send as photos, videos as video, .mp3/.m4a as audio, and an Ogg Opus .ogg/.opus as a voice note (Cloud API: .ogg as plain audio); other types as documents. ${
-                      PROVIDER === "cloud-api"
-                        ? "Max 16MB each."
-                        : "Max 100MB each; anything over 16MB, a video or photo included, goes as a document."
-                    }`,
+                  description: `Absolute file paths to attach. Images send as photos, videos as video, .mp3/.m4a as audio, and an Ogg Opus .ogg/.opus as a voice note (Cloud API: .ogg as plain audio); other types as documents. ${
+                    PROVIDER === "cloud-api"
+                      ? "Max 16MB each."
+                      : "Max 100MB each; anything over 16MB, a video or photo included, goes as a document."
+                  }`,
                 },
               },
               required: ["chat_id", "text"],
@@ -4757,7 +5307,7 @@ const handleToolCall = async (
         // puts on the request comes back as the owner's own reaction, so
         // without this the agent could approve itself. The reaction handler
         // also ignores this server's own sends; this refuses it up front.
-        if (permissionMessageMap.has(args.message_id as string))
+        if (desk.isCard(args.message_id as string))
           throw new Error(
             "refusing to react to a permission request: only the owner answers those",
           );
@@ -4838,6 +5388,9 @@ const handleToolCall = async (
       case "edit_message": {
         assertAllowedChat(args.chat_id as string);
         if (!sock) throw new Error("WhatsApp not connected");
+        // Nor may what the owner is asked be rewritten under their answer.
+        if (desk.isCard(args.message_id as string))
+          throw new Error("refusing to edit a permission request");
         const editKey = lookupKey(
           args.chat_id as string,
           args.message_id as string,
@@ -4954,7 +5507,11 @@ const handleToolCall = async (
         // cancelled client-side rather than answered. The margin covers the
         // re-check tick and any client configured tighter than the default.
         const arrived = await waitForUnreplied(40_000, seen, caller);
-        noteFor(seenBy, caller, arrived.map((m) => m.id));
+        noteFor(
+          seenBy,
+          caller,
+          arrived.map((m) => m.id),
+        );
         const { held } = unrepliedFor(caller);
         // Not "new": the first call on a connection hands over the backlog.
         const text = arrived.length
@@ -5086,7 +5643,11 @@ const handleToolCall = async (
           // exact follow-up call is the difference between a warning and a
           // dead end.
           const shown = entries.filter((e) => awaitingReply(e)).length;
-          noteFor(seenBy, caller, entries.map((e) => e.id));
+          noteFor(
+            seenBy,
+            caller,
+            entries.map((e) => e.id),
+          );
           const onlySeen = view.routeOf(chatId) !== null;
           const hidden = unreplied > shown ? unreplied - shown : 0;
           const header = `=== ${name} (chat_id=${chatId})${
@@ -5294,7 +5855,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     req.params.name,
     req.params.arguments,
   );
+  callArrived(
+    req.params.name,
+    req.params.arguments,
+    req.params._meta?.["claudecode/toolUseId"],
+  );
   if (answered) {
+    asked.delete(answered);
     logDiag(
       `permission_request ${answered} approved before relaying; not sent\n`,
     );
@@ -5305,6 +5872,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   // unreplied suffix), so nothing downstream changes.
   if (degraded()) return { content: [{ type: "text", text: conflictReason }] };
   const result = await handleToolCall(req, stdioSeen, SESSION_ID);
+  if (
+    req.params.name === "status" &&
+    ipcRelay &&
+    !ipcRelay.takesQuestions() &&
+    result.content?.[0]?.type === "text"
+  )
+    result.content[0].text += `\n${olderPrimaryNote()}`;
   // Only what this session may read: a count it can do nothing about would
   // send it looking, on every call.
   const pending = unrepliedFor(SESSION_ID).entries.length;
@@ -5516,6 +6090,13 @@ type MediaInfo = {
   mime?: string;
   name?: string;
 };
+
+/** What a message says: its text or caption, else what kind of thing it is (a
+ *  contact card, a place, a kind nothing here can read). "" for a file without
+ *  a caption, which classifyMedia names, and for what is no message at all. */
+function readText(msg: proto.IMessage | null | undefined): string {
+  return extractText(msg) || (classifyMedia(msg) ? "" : describeOther(msg));
+}
 
 function classifyMedia(
   msg: proto.IMessage | null | undefined,
@@ -5738,7 +6319,7 @@ async function logOwnerHandReply(
   // payload too — msg.documentMessage etc. is undefined on those until
   // unwrapped, so a forwarded file silently read as "no media" without this.
   const content = normalizeMessageContent(msg.message) ?? msg.message;
-  const text = selfNote?.text ?? extractText(content);
+  const text = selfNote?.text ?? readText(content);
   const media = classifyMedia(content);
   if (!text && !media) return; // reaction / protocol message — see NOTE 3
   // Self-sent media (Notes to Self, or the owner sending into any configured
@@ -5957,7 +6538,6 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
     // id is taken; every other fromMe message, "yes xxxxx" included, carries
     // on below.
     if (
-      !backlog &&
       tryClaimPermissionReply(
         msg,
         msg.key.remoteJid ?? "",
@@ -5965,6 +6545,7 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
         // inside ephemeralMessage, and with a trigger set nothing claims it
         // again further down (a "yes <id>" is not the trigger word).
         extractText(normalizeMessageContent(msg.message) ?? msg.message),
+        backlog,
       )
     )
       return;
@@ -5988,7 +6569,7 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
     // The server's own sends into this chat stopped at wasSentByServer above:
     // sendTracked records each id before the send, so no echo comes back here.
     const content = normalizeMessageContent(msg.message) ?? msg.message;
-    if (!extractText(content) && !classifyMedia(content)) return;
+    if (!readText(content) && !classifyMedia(content)) return;
     if (msg.key.id && messageAlreadyLogged(msg.key.id)) return;
     // The trigger word, when one is set. Checked after the permission claim
     // above, so "yes <id>" never needs it. Text and captions are checked
@@ -6034,7 +6615,7 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
   // (forwarded/captioned documents) and ephemeral/view-once wrappers hide the
   // real content one level down, so extraction must run on the unwrapped form.
   const normalizedContent = normalizeMessageContent(msg.message) ?? msg.message;
-  let text = extractText(normalizedContent);
+  let text = readText(normalizedContent);
   const mentionedJids = extractMentions(normalizedContent);
 
   // Store for later use by reply_to and download_attachment
@@ -6187,10 +6768,8 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
 
   // Permission reply intercept, only while that request id is outstanding.
   // On clients that never send permission requests, nothing is listening at
-  // all. Skipped for backlog like every other block that ACTS: a "yes"
-  // replayed from while we were offline answers a request that died with the
-  // process that asked it.
-  if (!backlog && tryClaimPermissionReply(msg, remoteJid, text)) return;
+  // all.
+  if (tryClaimPermissionReply(msg, remoteJid, text, backlog)) return;
 
   // Ack reaction
   const sendAck = () => {
@@ -6200,7 +6779,11 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
       }).catch(() => {});
     }
   };
-  if (!selfChatAwaitingTranscript) sendAck();
+  if (!selfChatAwaitingTranscript) {
+    sendAck();
+    if (!backlog && (text || classifyMedia(normalizedContent)))
+      remindOwner(remoteJid);
+  }
 
   // Media handling
   let imagePath: string | undefined;
@@ -6298,6 +6881,7 @@ async function handleMessage(msg: WAMessage, backlog = false): Promise<void> {
           }
           // For Claude: what was held back above goes out now.
           sendAck();
+          remindOwner(remoteJid);
           if (sock) {
             if (TYPING_LOOP_MS > 0) typing.start(remoteJid);
             else
@@ -6649,15 +7233,12 @@ async function handlePermissionReactions(
 ): Promise<void> {
   for (const { key, reaction } of reactions) {
     if (!key.id) continue;
-    const pending = permissionMessageMap.get(key.id);
-    if (!pending) continue;
-    // Same rule as tryClaimPermissionReply.
-    if (groupRoutes.active && reaction.key?.remoteJid?.endsWith("@g.us"))
-      continue;
-    const emoji = reaction.text;
-    const isApprove = ["👍", "✅", "👌", "🆗"].includes(emoji);
-    const isDeny = ["👎", "❌", "🚫", "✋"].includes(emoji);
-    if (!isApprove && !isDeny) continue;
+    const entry = desk.byCard(key.id);
+    const over = entry ? undefined : desk.closedByCard(key.id);
+    const cards = entry?.cards ?? over?.cards;
+    if (!cards) continue;
+    const answer = reactionAnswer(reaction.text ?? "");
+    if (!answer) continue;
     // A reaction this server sent (the react tool, an ack) is the agent's,
     // not the owner's, however its key reads: with the owner as the linked
     // account every reaction in their chat is fromMe. Without this an agent
@@ -6670,44 +7251,38 @@ async function handlePermissionReactions(
       );
       continue;
     }
-    const reactorJid =
-      reaction.key?.participant ?? reaction.key?.remoteJid ?? "";
-    // Same normalizing comparison claimPermission uses, for the same
-    // reason: the owner reaches us as @lid or as a phone jid depending on
-    // the path. A mismatch is dropped WITHOUT deleting the entry, so the
-    // owner's own reaction still works afterwards.
-    if (!reactorJid || !isAllowedJid(reactorJid, [pending.chatId])) {
+    // BOTH the chat it was made in and, where it names one, the person. A
+    // mismatch leaves the question open, so the owner's own still works.
+    const chatJid = reaction.key?.remoteJid ?? "";
+    const person = reaction.key?.participant;
+    const card = cards.find((c) => c.id === key.id)!;
+    if (
+      !mayAnswer(chatJid, [card]) ||
+      (person && !isAllowedJid(person, [card.chat]))
+    ) {
       logDiag(
-        `${LOG_PREFIX}: ignored permission reaction from ${reactorJid ? maskJid(reactorJid) : "unknown"} (not the chat we asked)\n`,
+        `${LOG_PREFIX}: ignored permission reaction from ${chatJid ? maskJid(chatJid) : "unknown"} (not the chat we asked)\n`,
       );
       continue;
     }
     // STILL ALLOWLISTED, re-checked now, not when the request was sent.
-    // A typed "yes <id>" only reaches claimPermission after gate(), so a
-    // contact removed since the request went out is refused there - but
-    // reactions never pass gate(), and without this a revoked owner could
-    // still approve by emoji. fromMe is the linked account itself, which
-    // the typed path also trusts without gate() (its note-to-self).
+    // A typed "yes <id>" from a contact only gets here after gate(), so one
+    // removed since the request went out is refused there - but reactions
+    // never pass gate(), and without this a revoked owner could still approve
+    // by emoji. fromMe is the linked account itself, which the typed path
+    // also trusts without gate() (its note-to-self).
     if (
       !reaction.key?.fromMe &&
-      !isAllowedJid(reactorJid, loadAccess().allowFrom)
+      !isAllowedJid(chatJid, loadAccess().allowFrom)
     ) {
       logDiag(
-        `${LOG_PREFIX}: ignored permission reaction from ${maskJid(reactorJid)} (no longer allowlisted)\n`,
+        `${LOG_PREFIX}: ignored permission reaction from ${maskJid(chatJid)} (no longer allowlisted)\n`,
       );
       continue;
     }
-    permissionMessageMap.delete(key.id);
-    void mcp.notification({
-      method: "notifications/claude/channel/permission",
-      params: {
-        request_id: pending.requestId,
-        behavior: isApprove ? "allow" : "deny",
-      },
-    });
-    logDiag(
-      `${LOG_PREFIX}: permission ${pending.requestId} ${isApprove ? "approved" : "denied"} via reaction ${emoji}\n`,
-    );
+    if (entry) answerQuestion(entry, answer, card.chat);
+    else
+      say(card.chat, `Nothing changed. That question was over: ${over!.how}`);
   }
 }
 
@@ -6763,6 +7338,8 @@ async function connectCloudApi(): Promise<void> {
   }
   sock = cloud;
   ownJid = cloud.user?.id ?? "";
+  linkOpen = true;
+  sendWaitingCards();
   connectedAt = Date.now();
   reconnectAttempt = 0;
   reconnectThrows = 0;
@@ -7007,6 +7584,9 @@ async function connectWhatsApp(): Promise<void> {
         );
       }
 
+      linkOpen = true;
+      sendWaitingCards();
+
       // Initialize server-side cron jobs from group configs
       initServerCrons();
 
@@ -7066,6 +7646,7 @@ async function connectWhatsApp(): Promise<void> {
 
     if (connection === "close") {
       sock = null;
+      linkOpen = false;
       // A dead socket can never complete pairing: WhatsApp drops the code it
       // registered for us along with the connection. Clear the flag so the
       // reconnect below re-registers it, otherwise we keep showing the user a
