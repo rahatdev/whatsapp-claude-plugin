@@ -4,6 +4,7 @@
 // through it. For the rules about which session is handed what.
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -17,7 +18,13 @@ import {
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { BufferJSON } from "@whiskeysockets/baileys";
+import {
+  aesEncryptGCM,
+  BufferJSON,
+  hmacSign,
+  proto,
+} from "@whiskeysockets/baileys";
+import { optionHash } from "../lib/polls";
 import { encode, IPC_HELLO_ID, ipcSocketPath, LineBuffer } from "./ipc";
 import { OWN_PHONE, pause, PRELOAD, until, WHISPER } from "./self-chat-fixture";
 
@@ -121,8 +128,9 @@ export class Session {
     return res.text();
   }
 
-  /** Waits until this session holds the (fake) connection, and opens it. */
-  async connected(): Promise<this> {
+  /** Waits until this session holds the (fake) connection, and opens it.
+   *  `line` is the last thing it says about that. */
+  async connected(line = "permission requests go to"): Promise<this> {
     const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
       try {
@@ -131,7 +139,7 @@ export class Session {
       await pause(50);
     }
     await this.control("/open");
-    await until(() => this.stderr.includes("permission requests go to"));
+    await until(() => this.stderr.includes(line));
     return this;
   }
 
@@ -199,6 +207,7 @@ export class SharedConnection {
   private readonly home = join(this.root, "home");
   private readonly preload = join(this.dir, "fake-baileys.ts");
   private readonly sentLog = join(this.dir, "fake-sent.jsonl");
+  private readonly numbersFile = join(this.root, "fake-numbers.json");
   private readonly sessions: Session[] = [];
   private connection: Session | undefined;
 
@@ -222,6 +231,11 @@ export class SharedConnection {
     );
   }
 
+  /** What WhatsApp answers about each number (self-chat-fixture.ts). */
+  whatsAppSays(numbers: Record<string, unknown>): void {
+    writeFileSync(this.numbersFile, JSON.stringify(numbers));
+  }
+
   /** Replaces the routes file whole, as its writer does. */
   route(routes: Record<string, unknown>): void {
     this.writeRoutes(JSON.stringify({ version: 1, routes }));
@@ -235,7 +249,10 @@ export class SharedConnection {
    *  neither, like a session started by hand. */
   async join(id?: string, env: Record<string, string> = {}): Promise<Session> {
     const session = await this.start(id, env);
-    if (!this.connection) this.connection = await session.connected();
+    if (!this.connection)
+      this.connection = await session.connected(
+        env.WHATSAPP_ACCESS_MODE === "static" ? "connected as" : undefined,
+      );
     else await relaying(session);
     return session;
   }
@@ -274,6 +291,7 @@ export class SharedConnection {
         WHATSAPP_TYPING_MAX_MINUTES: "0",
         FAKE_WA_PORT: String(port),
         FAKE_WA_SENT: this.sentLog,
+        FAKE_WA_NUMBERS: this.numbersFile,
         ...(id
           ? { WHATSAPP_SESSION_ID: id, WHATSAPP_ROUTES_FILE: this.routesFile }
           : {}),
@@ -327,4 +345,35 @@ function readLines(path: string): any[] {
         .filter(Boolean)
         .map((line) => JSON.parse(line))
     : [];
+}
+
+// What a voter's phone does (see lib/polls.test.ts).
+export function sealVote(
+  picked: string[],
+  pollId: string,
+  creator: string,
+  voter: string,
+  secret: string,
+) {
+  const sign = Buffer.concat([
+    Buffer.from(pollId),
+    Buffer.from(creator),
+    Buffer.from(voter),
+    Buffer.from("Poll Vote"),
+    new Uint8Array([1]),
+  ]);
+  const key = hmacSign(
+    sign,
+    hmacSign(Buffer.from(secret, "base64"), new Uint8Array(32)),
+  );
+  const iv = randomBytes(12);
+  const plain = proto.Message.PollVoteMessage.encode({
+    selectedOptions: picked.map(optionHash),
+  }).finish();
+  return {
+    encPayload: Buffer.from(
+      aesEncryptGCM(plain, key, iv, Buffer.from(`${pollId}\u0000${voter}`)),
+    ),
+    encIv: iv,
+  };
 }

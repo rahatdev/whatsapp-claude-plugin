@@ -1077,3 +1077,108 @@ describe("undo", () => {
     expect(viaWizard.out).toBe(viaUndo.out);
   });
 });
+
+describe("business", () => {
+  const setting = (dir: string) =>
+    JSON.parse(readFileSync(join(dir, "access.json"), "utf8"))
+      .businessFirstMessage;
+  /** The same command as a person in a terminal gives it. */
+  async function typed(dir: string, ...args: string[]) {
+    let out = "";
+    const child = Bun.spawn(["bun", CLI, ...args], {
+      env: { ...process.env, WHATSAPP_STATE_DIR: dir },
+      terminal: { data: (_, data) => void (out += data.toString()) },
+    });
+    return { code: await child.exited, out };
+  }
+
+  test("on needs a terminal, and without one nothing is written", () => {
+    const dir = freshStateDir();
+    run(dir, "allow", "1@s.whatsapp.net");
+    const before = readFileSync(join(dir, "access.json"), "utf8");
+    const res = run(dir, "business", "on");
+    expect(res.code).toBe(1);
+    expect(res.out).toContain("needs a real terminal");
+    expect(readFileSync(join(dir, "access.json"), "utf8")).toBe(before);
+    expect(run(dir, "status").out).toContain(
+      "businesses: only those on the allowlist",
+    );
+  });
+
+  test("a person switches it on, sets the limit, and anybody can stop it", async () => {
+    const dir = freshStateDir();
+    run(dir, "allow", "1@s.whatsapp.net");
+    expect((await typed(dir, "business", "on")).code).toBe(0);
+    expect(setting(dir)).toEqual({ enabled: true, perDay: 10 });
+    expect((await typed(dir, "business", "on", "--per-day", "4")).code).toBe(0);
+    expect(run(dir, "status").out).toContain("to 4 new one(s) in 24 hours");
+    // Every other change leaves it as it is.
+    run(dir, "allow", "2@s.whatsapp.net");
+    run(dir, "policy", "allowlist");
+    expect(setting(dir)).toEqual({ enabled: true, perDay: 4 });
+
+    expect(run(dir, "business", "off").code).toBe(0);
+    expect(setting(dir)).toEqual({ enabled: false, perDay: 4 });
+    await typed(dir, "business", "on");
+    expect(setting(dir)).toEqual({ enabled: true, perDay: 4 });
+  }, 20000);
+
+  test("a limit that is none is refused", async () => {
+    const dir = freshStateDir();
+    for (const n of ["0", "51", "2.5", "many", "", "1e1"]) {
+      const res = await typed(dir, "business", "on", "--per-day", n);
+      expect(res.out).toContain("whole number from 1 to 50");
+      expect(res.code).toBe(1);
+    }
+    expect((await typed(dir, "business", "on", "now")).code).toBe(1);
+    expect((await typed(dir, "business")).code).toBe(1);
+    expect(existsSync(join(dir, "access.json"))).toBe(false);
+  }, 20000);
+
+  test("a damaged setting is off, and status says so", () => {
+    const dir = freshStateDir();
+    for (const damaged of [
+      true,
+      "on",
+      { enabled: "yes" },
+      { enabled: true, perDay: 1000 },
+    ]) {
+      writeFileSync(
+        join(dir, "access.json"),
+        JSON.stringify({
+          dmPolicy: "allowlist",
+          allowFrom: [],
+          groups: {},
+          pending: {},
+          businessFirstMessage: damaged,
+        }),
+      );
+      expect(run(dir, "status").out).toContain(
+        "businesses: only those on the allowlist",
+      );
+    }
+    expect(run(dir, "business", "off").code).toBe(0);
+    expect(setting(dir).enabled).toBe(false);
+  });
+
+  test("with the Cloud API it is refused", async () => {
+    const dir = freshStateDir();
+    writeFileSync(join(dir, ".env"), "WHATSAPP_PROVIDER=cloud-api\n");
+    const res = await typed(dir, "business", "on");
+    expect(res.code).toBe(1);
+    expect(res.out).toContain("Cloud API has no way to ask");
+    expect(existsSync(join(dir, "access.json"))).toBe(false);
+  });
+
+  test("an undo does not switch it on again", async () => {
+    const dir = freshStateDir();
+    await typed(dir, "business", "on");
+    // The backup holds "on".
+    run(dir, "allow", "1@s.whatsapp.net", "--backup");
+    run(dir, "business", "off");
+    expect(run(dir, "undo").code).toBe(0);
+    const after = JSON.parse(readFileSync(join(dir, "access.json"), "utf8"));
+    expect(after.allowFrom).toEqual([]);
+    expect(after.businessFirstMessage.enabled).toBe(false);
+  });
+});

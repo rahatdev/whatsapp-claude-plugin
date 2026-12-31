@@ -123,6 +123,7 @@ bun scripts/access.ts pair <code>            # approve someone who messaged you
 bun scripts/access.ts allow <jid>            # add directly
 bun scripts/access.ts remove <jid>
 bun scripts/access.ts group add <groupJid> [--mention] [--allow jid1,jid2]
+bun scripts/access.ts business on            # let sessions write first to businesses, off by default
 bun scripts/access.ts set replyToMode first  # ackReaction, textChunkLimit, chunkMode, mentionPatterns
 ```
 
@@ -142,7 +143,7 @@ transcription and context recovery also work with Cloud API.
 - **Polls.** `send_poll` asks a chat a question with up to 12 options; every vote comes back to the session as a message (linked device).
 - **Voice transcription.** Incoming voice notes are transcribed locally via mlx-whisper (see [setup](#voice-transcription-optional)); without the script they arrive as plain attachments.
 - **Note-to-self commands.** Linked on your own number, your "Message yourself" chat talks straight to Claude, typed or by voice note, optionally only when a message starts with a trigger word such as "Nora", and answered by the one session you name ([details](./USAGE.md#talking-to-claude-from-your-own-chat)).
-- **Access control.** Pairing codes, allowlists, and per-group policies gate every inbound message — strangers never reach your session. Managed via `/whatsapp-channel:access` in Claude Code, or `bun scripts/access.ts` anywhere.
+- **Access control.** Pairing codes, allowlists, and per-group policies gate every inbound message — strangers never reach your session. If you switch it on, a session may write first to a [business that is not on the list](./ACCESS.md#a-first-message-to-a-business), a few a day. Managed via `/whatsapp-channel:access` in Claude Code, or `bun scripts/access.ts` anywhere.
 - **Per-group personalities.** Each group gets its own `config.md` with a custom personality and conversation memory.
 - **One group for one session.** Of several sessions on one machine, a group can belong to a single one: only that session is handed its messages, and files for it leave from one folder ([details](./ACCESS.md#one-group-for-one-session)).
 - **Permission relay.** Approve or deny any session's tool requests from your own WhatsApp chat with an emoji reaction (👍 / 👎).

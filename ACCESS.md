@@ -30,6 +30,60 @@ All state lives in `~/.whatsapp-channel/access.json`. The `/whatsapp-channel:acc
 /whatsapp-channel:access policy allowlist
 ```
 
+### A first message to a business
+
+Off by default.
+Switched on, a session may send a first text to a business that is not on the allowlist, for example to ask several restaurants for a table, and it is handed what they answer.
+Linked device only.
+
+You switch it on, in a terminal of your own; the command refuses to run without one:
+
+```sh
+bun scripts/access.ts business on                # up to 10 new businesses in 24 hours
+bun scripts/access.ts business on --per-day 4    # your own limit, 1 to 50
+bun scripts/access.ts business off               # stops it, for those already written to as well
+```
+
+**How a business is recognised.**
+WhatsApp is asked two things right before the first message: whether the number exists, and for its business profile.
+It passes only when both answers are about that very number and the profile has something in it.
+A private account has no such profile.
+A check that cannot be made is a refusal: no connection, no answer within 15 seconds, an answer about another number, a group, or an `@lid` whose number is not known.
+
+**What that does not prove.**
+Anybody can install WhatsApp Business and fill in a profile.
+It says nothing about whether the shop is honest, who runs it, or whether the number belongs to the shop it names.
+
+**What it opens.**
+
+- Only text can be sent, with `reply`. No files, mentions, reactions, polls or edits.
+- What the business sends is handled like any contact's: a photo is downloaded and a voice note transcribed. Its messages are marked as from a business wherever a session reads them.
+- The answers go to the one session that wrote first. While that session is not running they wait for it, and the default session is told whose they are and how many, not what they say. Sessions without a name cannot be told apart and share such a chat.
+- No other session can write there. To hand the chat over, put the number on the allowlist, which makes it an ordinary contact.
+- It closes 14 days after the last text sent there. What the business sends does not keep it open. After that a text is a first message again, checked and counted again.
+
+**What it does not give.**
+The number is never added to `allowFrom`.
+It cannot approve a permission request, be the owner, vote in a poll or use `/new`; no pairing code is offered to it, not after its chat is over either (for 45 days), and nothing goes back to it by itself, not even a reaction, "typing…" or a read receipt.
+Everybody else who writes to you unasked is treated as before.
+
+**The limits** count over all sessions on the account, on disk and before anything is sent, so a restart starts no new count.
+At most four numbers are looked up for each new business the limit allows, so that no session can work through a list of private numbers.
+
+Every first message that was allowed or refused leaves a line in `diag.log` with the number masked.
+The whole number, the time, the session and the category are in `~/.whatsapp-channel/.business-chats.json`, which only you can read.
+If that file is damaged, no business is written to or heard until you repair or delete it.
+Deleting it closes every such chat and starts a new count; messages already logged still show only to the session they belonged to, because the log says whose they are.
+A contact you took off the allowlist can be written to this way too, if the number has a business profile.
+
+With the [Cloud API](./docs/cloud-api.md) and in static mode a first message is refused, and the error says why: the first cannot ask whether a number is a business, the second keeps no files to count in.
+Another program that decides which `reply` calls to let through by looking at `allowFrom` does not know these chats, and will ask you about each message.
+The terminal rule keeps a session from switching this on in passing.
+It is no wall against one that can run any command or change any file as your user, and can so fake a terminal: deny your agents `scripts/access.ts`, `access.json` and `.business-chats.json`.
+
+Restart every session after updating to 0.39.0.
+While one of an older version holds the connection, the others refuse to read messages as soon as such a chat exists, because it cannot keep that chat apart; and it drops the setting when it saves `access.json`.
+
 ## User IDs (JIDs)
 
 WhatsApp identifies users by **JIDs** — phone number + `@s.whatsapp.net`, e.g. `886912345678@s.whatsapp.net`. The allowlist stores JIDs.
@@ -142,11 +196,12 @@ With neither variable set, nothing changes.
 A session started for one task should not be handed every direct message you get.
 When a routes file is in use **and** [`WHATSAPP_SELF_CHAT_SESSION`](./USAGE.md#one-session-answers-whatsapp_self_chat_session) names a session, every chat belongs to one session, and only that one is handed and shown its messages:
 
-| Chat                                   | Belongs to                                                          |
-| -------------------------------------- | ------------------------------------------------------------------- |
-| A group in `routes`                    | Its session. While that one is not running, its messages wait.      |
-| A direct chat in `chats`, for its time | The session it was given to. After that, the default session again. |
-| Everything else, your own chat too     | The default session, the one `WHATSAPP_SELF_CHAT_SESSION` names.    |
+| Chat                                   | Belongs to                                                                         |
+| -------------------------------------- | ---------------------------------------------------------------------------------- |
+| A group in `routes`                    | Its session. While that one is not running, its messages wait.                     |
+| A direct chat in `chats`, for its time | The session it was given to. After that, the default session again.                |
+| A business a session wrote to first    | That session, see [A first message to a business](#a-first-message-to-a-business). |
+| Everything else, your own chat too     | The default session, the one `WHATSAPP_SELF_CHAT_SESSION` names.                   |
 
 A group that nobody was given keeps its mention rule.
 While the default session is not running, its messages wait; it is told on its return in which chats.
@@ -357,6 +412,10 @@ Two different notices, from the same script (`scripts/update-notice.ts`):
   // Where permission requests go and who may approve them. Must be in allowFrom.
   // Stamped by the server when missing (the linked account on a fresh install).
   "owner": "886912345678@s.whatsapp.net",
+
+  // Whether a session may write first to a business that is not in allowFrom.
+  // Set it with `bun scripts/access.ts business on|off`. Missing = off.
+  "businessFirstMessage": { "enabled": false, "perDay": 10 },
 
   // Groups the channel is active in. Empty object = DM-only.
   "groups": {

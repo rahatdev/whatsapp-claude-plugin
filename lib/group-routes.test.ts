@@ -398,6 +398,7 @@ describe("one owner per chat", () => {
     keyOf: (id) => (id === LID ? DM : id),
     isOwn: (id) => id === OWN,
     now: NOW,
+    businessOf: () => null,
     ...more,
   });
   const view = (
@@ -546,6 +547,59 @@ describe("one owner per chat", () => {
     const v = view({}, {}, { [G1]: route("n1") });
     expect(who(v, G1)).toEqual(["n1"]);
     expect(who(v, DM)).toEqual(["n1"]);
+  });
+
+  describe("a business that a session wrote to", () => {
+    const wroteTo = (session: string): Partial<Around> => ({
+      businessOf: (id) =>
+        id === DM || id === LID
+          ? { session, name: "Iris", from: NOW - HOUR + 500 }
+          : null,
+    });
+
+    test("is that session's alone, with a routes file or without", () => {
+      for (const v of [
+        view({}, wroteTo("iris")),
+        new RouteView([], false, [], around(wroteTo("iris"))),
+        new RouteView(
+          [],
+          false,
+          [],
+          around({ ...wroteTo("iris"), defaultName: null }),
+        ),
+      ])
+        for (const id of [DM, LID]) {
+          expect(who(v, id)).toEqual(["iris"]);
+          expect(v.givenTo(id)?.session).toBe("iris");
+        }
+      expect(who(view({}, wroteTo("iris")), G1)).toEqual(["s1"]);
+    });
+
+    test("is nobody's while that session is away, and it is said whose", () => {
+      const v = view({}, { ...wroteTo("iris"), isHere: () => false });
+      expect(who(v, DM)).toEqual(["iris"]);
+      expect(v.heldFrom(DM, "n1")).toEqual({
+        by: { session: null, name: "Iris", files: null },
+      });
+    });
+
+    test("goes to another one by the user's own word, for that time", () => {
+      expect(who(view({ [DM]: grant("s1") }, wroteTo("iris")), LID)).toEqual([
+        "s1",
+      ]);
+      const over = { [DM]: grant("s1", { until: NOW - 1 }) };
+      expect(who(view(over, wroteTo("iris")), DM)).toEqual(["iris"]);
+    });
+
+    test("written to by a session without a name, those share it", () => {
+      expect(who(view({}, wroteTo("")), DM)).toEqual([""]);
+    });
+
+    test("shows that session nothing from before it was opened", () => {
+      const v = view({}, wroteTo("iris"));
+      expect(v.since(DM, "iris")).toBe(NOW - HOUR);
+      expect(v.since(DM, "n1")).toBe(0);
+    });
   });
 
   test("sessionKey is the id, else the name, else nobody", () => {

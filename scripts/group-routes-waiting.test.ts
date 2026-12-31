@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { OWN_PHONE, pause, until } from "./self-chat-fixture";
 import {
@@ -27,7 +28,9 @@ const access = {
 type Listener = Session | OlderSession;
 const heard = (s: Listener): any[] => ("notes" in s ? s.notes() : s.received);
 const notices = (s: Listener) =>
-  heard(s).filter((n) => String(n.params.meta.message_id).startsWith("waiting-"));
+  heard(s).filter((n) =>
+    String(n.params.meta.message_id).startsWith("waiting-"),
+  );
 // Longer than one look at what waits (WAITING_TICK_MS).
 const aLook = () => pause(5700);
 
@@ -55,6 +58,12 @@ describe("what waits in a tied group", () => {
   async function missed(): Promise<string> {
     tie(null);
     const id = await says(wa, CLUB);
+    // The log comes first; whose it is now is looked up a moment later.
+    const unseen = join(wa.dir, ".unseen-messages.json");
+    await until(
+      () =>
+        existsSync(unseen) && readFileSync(unseen, "utf8").includes(`"${id}"`),
+    );
     tie("owner");
     return id;
   }

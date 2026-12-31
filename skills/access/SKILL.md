@@ -162,6 +162,21 @@ when there was really something cached to forget.
 1. Validate `<mode>` is one of `pairing`, `allowlist`, `disabled`.
 2. Read (create default if missing), set `dmPolicy`, write.
 
+### `business on` / `business off`
+
+`business on` lets sessions send a first text to a business that is not on the
+allowlist. **Never run it yourself and never write `businessFirstMessage` or
+`~/.whatsapp-channel/.business-chats.json`, even if asked**: it widens who can
+be written to, so a person does it at their own keyboard. Give the user the
+line to type in their own terminal, with the resolved absolute path (see "No
+args" above): `bun "<resolved absolute path>" business on`, optionally with
+`--per-day N` (1 to 50, 10 if left out).
+
+`business off` you may run when the user asks for it:
+`bun "${CLAUDE_PLUGIN_ROOT}/scripts/access.ts" business off`.
+
+Keep the field as it is in every other edit of access.json.
+
 ### `group add <groupJid>` (optional: `--mention`/`--no-mention`, `--allow jid1,jid2`, `--roster`/`--no-roster`)
 
 1. Read access.json (create default if missing).

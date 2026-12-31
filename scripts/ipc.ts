@@ -32,7 +32,8 @@ export type IpcMessage =
   // an older secondary skips a type it does not know, and passes every notify
   // on to its MCP client.
   // chats (0.38.0): it holds back direct chats too, not groups alone.
-  | { type: "routes"; files: unknown; chats?: unknown }
+  // businesses (0.39.0): and those with a business a session wrote to.
+  | { type: "routes"; files: unknown; chats?: unknown; businesses?: unknown }
   // Permission questions (0.37.0). Types of their own for the same reason.
   // primary -> secondary, before the hello ack: this primary takes them.
   | { type: "takes-questions" }

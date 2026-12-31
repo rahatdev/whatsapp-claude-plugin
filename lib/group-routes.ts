@@ -46,6 +46,10 @@
 // mistake falls the other way: a chat entry that makes no sense, is over, or
 // disagrees with another is no entry, and the chat stays with the default
 // session. Older versions skip "chats".
+//
+// A direct chat with a business that a session was let write to without the
+// allowlist (lib/business-chats.ts) is that session's, here or not, like a
+// tied group. Only a grant above goes before it: that is the user's own word.
 
 import {
   closeSync,
@@ -96,7 +100,12 @@ export type Around = {
   /** The owner's own chat, which is never given away. */
   isOwn: (chatId: string) => boolean;
   now: number;
+  /** The session that wrote to this business, null for any other chat. */
+  businessOf: (chatId: string) => BusinessOwner | null;
 };
+
+/** `session` is "" for a session without an id or a name. */
+export type BusinessOwner = { session: string; name: string; from: number };
 
 const NOTHING_AROUND: Around = {
   defaultName: null,
@@ -105,6 +114,7 @@ const NOTHING_AROUND: Around = {
   keyOf: (id) => id,
   isOwn: () => false,
   now: 0,
+  businessOf: () => null,
 };
 
 /** Why a group is kept from a session: it belongs to somebody else, or the
@@ -292,10 +302,15 @@ export class RouteView {
     return [...new Set(ids)].filter((id) => this.grantOf(id) !== null);
   }
 
-  /** The session this chat was given to by name: a tied group's, or a direct
-   *  chat's while it lasts. Null when it was given to nobody. */
+  /** The session this chat was given to by name: a tied group's, a direct
+   *  chat's while it lasts, or the one that wrote to this business. Null when
+   *  it was given to nobody. */
   givenTo(chatId: string): { session: string | null } | "unknown" | null {
-    return this.routeOf(chatId) ?? this.grantOf(chatId);
+    return (
+      this.routeOf(chatId) ??
+      this.grantOf(chatId) ??
+      this.around.businessOf(chatId)
+    );
   }
 
   /** Whether the chat is handed to certain sessions only, not to everybody. */
@@ -306,8 +321,10 @@ export class RouteView {
   /** Why this session must not see the chat, or null when it may:
    *   1. a tied group is its session's, here or not;
    *   2. a direct chat that was given away is that session's while it lasts;
-   *   3. everything else is the default session's, when one is named;
-   *   4. with none named it is everybody's, but for a session that has a group
+   *   3. a business that is not on the allowlist is the session's that wrote
+   *      to it, here or not;
+   *   4. everything else is the default session's, when one is named;
+   *   5. with none named it is everybody's, but for a session that has a group
    *      of its own: people it does not work for write there, so it is handed
    *      that group and nothing else. */
   heldFrom(chatId: string, session: string): Held | null {
@@ -338,6 +355,21 @@ export class RouteView {
       return session !== "" && given.session === session
         ? null
         : { by: { files: null, ...given } };
+    const business = this.around.businessOf(chatId);
+    if (business)
+      // "" is a session like any other here: those without a name cannot be
+      // told apart, so what one of them wrote to is theirs together.
+      return business.session === session
+        ? null
+        : {
+            by: {
+              session: this.around.isHere(business.session)
+                ? business.session
+                : null,
+              name: nameOf(business.name),
+              files: null,
+            },
+          };
     if (this.oneOwner)
       return this.around.defaults.has(session)
         ? null
@@ -377,10 +409,9 @@ export class RouteView {
    *  was for this conversation, not for all that was written there before. */
   since(chatId: string, session: string): number {
     const grant = this.grantOf(chatId);
+    const own = grant ?? this.around.businessOf(chatId);
     // WhatsApp stamps whole seconds.
-    return grant?.session === session
-      ? Math.floor(grant.from / 1000) * 1000
-      : 0;
+    return own?.session === session ? Math.floor(own.from / 1000) * 1000 : 0;
   }
 
   /** Whether this session may see this message. */
