@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomBytes } from "node:crypto";
 import {
   mkdirSync,
   readFileSync,
@@ -9,13 +8,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { aesEncryptGCM, hmacSign, proto } from "@whiskeysockets/baileys";
 import { agedOutKey } from "../lib/message-view";
-import { optionHash } from "../lib/polls";
 import { ownStartTime, startFakePrimary } from "./ipc-test-helpers";
 import { OWN_PHONE, pause, until } from "./self-chat-fixture";
 import {
   OlderSession,
+  sealVote,
   SharedConnection,
   textOf,
   type Session,
@@ -1064,34 +1062,3 @@ describe("without the variables", () => {
     }
   }, 60000);
 });
-
-// What a voter's phone does (see lib/polls.test.ts).
-function sealVote(
-  picked: string[],
-  pollId: string,
-  creator: string,
-  voter: string,
-  secret: string,
-) {
-  const sign = Buffer.concat([
-    Buffer.from(pollId),
-    Buffer.from(creator),
-    Buffer.from(voter),
-    Buffer.from("Poll Vote"),
-    new Uint8Array([1]),
-  ]);
-  const key = hmacSign(
-    sign,
-    hmacSign(Buffer.from(secret, "base64"), new Uint8Array(32)),
-  );
-  const iv = randomBytes(12);
-  const plain = proto.Message.PollVoteMessage.encode({
-    selectedOptions: picked.map(optionHash),
-  }).finish();
-  return {
-    encPayload: Buffer.from(
-      aesEncryptGCM(plain, key, iv, Buffer.from(`${pollId}\u0000${voter}`)),
-    ),
-    encIv: iv,
-  };
-}

@@ -53,6 +53,12 @@ import {
 } from "./ranking";
 import { wizardCmd } from "./wizard-cmd";
 import { channelProvider, stateEnvironment } from "../lib/provider";
+import {
+  isPerDay,
+  parseBusinessSetting,
+  PER_DAY_DEFAULT,
+  PER_DAY_MAX,
+} from "../lib/business-chats";
 
 const STATE_DIR =
   process.env.WHATSAPP_STATE_DIR ?? join(homedir(), ".whatsapp-channel");
@@ -98,6 +104,9 @@ type Access = {
   // true only when `set owner` stored the owner. Linked-device mode stamps
   // allowFrom[0] on its own, so Cloud API trusts an owner only with this flag.
   ownerExplicit?: boolean;
+  // Whether a session may write first to a business that is not allowlisted
+  // (lib/business-chats.ts). Written by `business` alone.
+  businessFirstMessage?: unknown;
   [key: string]: unknown;
 };
 
@@ -188,6 +197,11 @@ const USAGE = `Usage: bun scripts/access.ts <command>
   policy <${POLICIES.join("|")}>   set the DM policy
   group add <groupJid> [--mention|--no-mention] [--allow a,b] [--roster|--no-roster] [--context|--no-context]
   group rm <groupJid>             stop responding in a group (files kept)
+  business on [--per-day N]       let a session send a first text to a business
+                                   that is not on the allowlist, to N new ones
+                                   in 24 hours (${PER_DAY_DEFAULT} unless you say otherwise, at most
+                                   ${PER_DAY_MAX}). Needs a real terminal.
+  business off                    stop that, for those already written to as well
   review                          open the access screen in a NEW terminal
                                    window, wait for it, then print what
                                    changed. Takes no arguments.
@@ -313,6 +327,7 @@ function status(): void {
     cloud
       ? '            Cloud has no fallback owner; runtime status verifies the recipient. Change with "set owner <jid>"'
       : `            permission requests go here; change with "set owner <jid>"`,
+    `businesses: ${businessLine(a)}`,
     `allowFrom:  ${a.allowFrom.length} contact(s)`,
     ...a.allowFrom.map(
       (jid) =>
@@ -334,6 +349,87 @@ function status(): void {
     );
   }
   process.stdout.write(lines.join("\n") + "\n");
+}
+
+/** The setting in words, as the server reads it. */
+function businessLine(a: { businessFirstMessage?: unknown }): string {
+  const setting = parseBusinessSetting(a.businessFirstMessage);
+  if (setting)
+    return `a first text without the allowlist, to ${setting.perDay} new one(s) in 24 hours (stop it with "business off")`;
+  const { enabled } = (a.businessFirstMessage ?? {}) as { enabled?: unknown };
+  return enabled === undefined || enabled === false
+    ? "only those on the allowlist"
+    : 'only those on the allowlist (the setting is damaged, so it is off; set it again with "business on")';
+}
+
+function business(args: string[]): void {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args,
+      options: { "per-day": { type: "string" } },
+      allowPositionals: true,
+    });
+  } catch (err) {
+    die(`${(err as Error).message}\n\n${USAGE}`);
+  }
+  const { "per-day": perDayArg } = parsed.values;
+  const [mode, ...more] = parsed.positionals;
+  if ((mode !== "on" && mode !== "off") || more.length > 0)
+    die(`Say "business on" or "business off".\n\n${USAGE}`);
+  const a = load();
+  if (mode === "off") {
+    if (perDayArg !== undefined) die('--per-day goes with "business on".');
+    a.businessFirstMessage = {
+      ...(typeof a.businessFirstMessage === "object"
+        ? a.businessFirstMessage
+        : {}),
+      enabled: false,
+    };
+    save(a);
+    process.stdout.write(
+      "Off. A business that is not on the allowlist can no longer be written to, and what those already written to send is dropped.\n",
+    );
+    return;
+  }
+  const before = (a.businessFirstMessage ?? {}) as { perDay?: unknown };
+  const perDay =
+    perDayArg !== undefined
+      ? /^\d+$/.test(perDayArg)
+        ? Number(perDayArg)
+        : NaN
+      : isPerDay(before.perDay)
+        ? before.perDay
+        : PER_DAY_DEFAULT;
+  if (!isPerDay(perDay))
+    die(`--per-day must be a whole number from 1 to ${PER_DAY_MAX}.`);
+  // It widens who can be written to, so it takes a person at a keyboard: a
+  // session's own shell has no terminal. A speed bump, not a wall: a program
+  // can fake one (ACCESS.md says what to deny).
+  if (!process.stdin.isTTY)
+    die(
+      'Switching this on needs a real terminal, so that no session does it in passing. Open one and run it there. "business off" works anywhere.',
+    );
+  let cloud = false;
+  try {
+    cloud =
+      channelProvider(stateEnvironment(join(STATE_DIR, ".env"))) ===
+      "cloud-api";
+  } catch {}
+  if (cloud)
+    die(
+      "The Cloud API has no way to ask whether a number is a business, so this works with a linked device only. Allow the number with `allow <jid>` instead.",
+    );
+  a.businessFirstMessage = { enabled: true, perDay };
+  save(a);
+  process.stdout.write(
+    [
+      `On. A session may send a first text to a business that is not on the allowlist, to ${perDay} new one(s) in 24 hours.`,
+      "A business is a number with a business profile on WhatsApp. Anybody can make one, so it proves nothing about who they are.",
+      "Its answers go to the session that wrote to it, until 14 days after the last text sent there. It cannot approve anything.",
+      'Sessions that run already take this from their next message. "business off" stops it.',
+    ].join("\n") + "\n",
+  );
 }
 
 function pair(code: string): void {
@@ -989,7 +1085,7 @@ function undo(args: string[]): void {
   const currentBytes = existsSync(ACCESS_FILE)
     ? readFileSync(ACCESS_FILE)
     : Buffer.from(JSON.stringify(EMPTY_ACCESS, null, 2) + "\n");
-  const bakBytes = readFileSync(ACCESS_BAK_FILE);
+  let bakBytes = readFileSync(ACCESS_BAK_FILE);
   let current: Access;
   let bak: Access;
   try {
@@ -1005,6 +1101,15 @@ function undo(args: string[]): void {
     );
   }
   const d = diffAccess(current, bak);
+  // An undo never touches whether businesses can be written to: it needs no
+  // terminal, and would switch that on again behind the back of an "off".
+  if (
+    JSON.stringify(bak.businessFirstMessage) !==
+    JSON.stringify(current.businessFirstMessage)
+  ) {
+    bak.businessFirstMessage = current.businessFirstMessage;
+    bakBytes = Buffer.from(JSON.stringify(bak, null, 2) + "\n");
+  }
   if (isEmpty(d)) {
     process.stdout.write(
       "The previous access.json is identical to the current one - undo would change nothing.\n",
@@ -1256,6 +1361,9 @@ switch (command) {
   }
   case "group":
     group(rest);
+    break;
+  case "business":
+    business(rest);
     break;
   case "wizard": {
     // `review` waits on this file, not on the child process: `cmd /c start`

@@ -50,12 +50,21 @@ const BAILEYS = require.resolve("@whiskeysockets/baileys");
 // was recorded only after the send pass by luck.
 export const PRELOAD = `
 import { plugin } from "bun";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 const real = await import(${JSON.stringify(BAILEYS)});
 const SENT = process.env.FAKE_WA_SENT;
 let current;
 let refused = 0;
 let n = 0;
+// What WhatsApp says about a number, by number, out of a file the test writes:
+// { found: what onWhatsApp returns, profile: what getBusinessProfile returns,
+//   fails: either throws, slow: milliseconds before the profile comes }.
+function saysAbout(number) {
+  appendFileSync(SENT, JSON.stringify({ jid: number, content: { lookup: true } }) + "\\n");
+  const says = JSON.parse(readFileSync(process.env.FAKE_WA_NUMBERS, "utf8"))[number] ?? { found: [] };
+  if (says.fails) throw new Error("Connection Closed");
+  return says;
+}
 function makeFakeSocket() {
   const listeners = new Map();
   const ev = {
@@ -119,6 +128,16 @@ function makeFakeSocket() {
     async readMessages(keys) {
       appendFileSync(SENT, JSON.stringify({ jid: keys[0]?.remoteJid, content: { read: keys[0]?.id } }) + "\\n");
     },
+    async onWhatsApp(number) { return saysAbout(number).found; },
+    async getBusinessProfile(number) {
+      const { profile, slow } = saysAbout(number);
+      if (slow) await new Promise((r) => setTimeout(r, slow));
+      return profile;
+    },
+    // { "<lid>": { pn: "<phone id>" } } in the same file.
+    signalRepository: { lidMapping: { async getPNForLID(lid) {
+      return JSON.parse(readFileSync(process.env.FAKE_WA_NUMBERS, "utf8"))[lid]?.pn;
+    } } },
     async groupFetchAllParticipating() { return {}; },
     async updateMediaMessage(m) { return m; },
     end() {},

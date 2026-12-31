@@ -644,3 +644,28 @@ test("Cloud sends permission requests only to an ownerExplicit owner", async () 
     await server.close();
   }
 }, 60000);
+
+test("Cloud refuses a first message to a business, and says why", async () => {
+  const access = {
+    dmPolicy: "allowlist",
+    allowFrom: [owner],
+    owner,
+    groups: {},
+    pending: {},
+    businessFirstMessage: { enabled: true, perDay: 5 },
+  };
+  const server = await startCloudServer(access);
+  try {
+    const result = await server.tool("reply", {
+      chat_id: "886900000099@s.whatsapp.net",
+      text: "A table for two?",
+    });
+    expect(result.isError).toBe(true);
+    expect(server.text(result)).toContain(
+      "the Cloud API has no way to ask whether a number is a business",
+    );
+    expect(server.graphSends()).toHaveLength(0);
+  } finally {
+    await server.close();
+  }
+}, 60000);

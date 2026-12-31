@@ -69,6 +69,9 @@ WhatsApp (phone) ←─ Baileys ─→ MCP Server (server.ts) ←─ stdio ─�
                             ├─ messages.jsonl   (inbound + owner/Claude context lines, pruned
                             │                    hourly to WHATSAPP_MESSAGE_TTL_DAYS, default 7)
                             ├─ sent.jsonl       (id + ts of the plugin's own sends, 24h)
+                            ├─ .business-chats.json  (businesses written to without the
+                            │                    allowlist: number, session, time; the
+                            │                    daily count; only the connected server writes)
                             ├─ polls.json       (send_poll's polls + the secret their votes need, 30 days)
                             ├─ .permission-cards.json  (cards of open permission questions, so the next
                             │                    primary knows them; ids and tool names, no text)

@@ -21,6 +21,8 @@ export type ViewableEntry = {
    *  added that do; an absolute in a comment outlives whatever made it true.) */
   image_path?: string;
   attachment_kind?: string;
+  /** From or to a business that is not on the allowlist (business-chats.ts). */
+  business?: unknown;
 };
 
 /** An inbound line still waiting for an answer. A `routed: false` line was
@@ -766,7 +768,9 @@ export function renderLogEntry(
         ? ownerName
         : entry.routed === false
           ? `${entry.user}${NOT_ADDRESSED}`
-          : entry.user,
+          : entry.business && entry.direction !== "out"
+            ? `${entry.user} (business)`
+            : entry.user,
     text: mediaPlaceholder(entry) || entry.text,
   };
 }

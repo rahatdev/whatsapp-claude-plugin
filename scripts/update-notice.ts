@@ -57,6 +57,15 @@ if (!isStaticMode()) {
   // latest.
   const CHANGELOG: { version: string; notes: string[] }[] = [
     {
+      version: "0.39.0",
+      notes: [
+        "New, off by default: a session may write first to a business that is not on the allowlist.",
+        'Switch it on with "access.ts business on" in your own terminal (see ACCESS.md).',
+        "Its answers go to the session that wrote, and it can never approve anything.",
+        "Restart every session: an older one cannot keep these chats apart and drops the setting.",
+      ],
+    },
+    {
       version: "0.38.0",
       notes: [
         "With a routes file and WHATSAPP_SELF_CHAT_SESSION set, every chat belongs to one session.",

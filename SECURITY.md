@@ -30,5 +30,9 @@ to fix the issue before any public disclosure.
   the git history or in a PR, treat it as a security report.
 - Access control (DM/group allowlists, pairing codes, LID↔phone mapping) is a security
   boundary. Bugs that let an unauthorized sender trigger the agent are in scope.
+- The one way past the allowlist is a [first message to a business](./ACCESS.md#a-first-message-to-a-business),
+  off by default. Bugs that open it for a number without a business profile, past its
+  daily limit, or that give such a number any right beyond being read by the session that
+  wrote to it, are in scope.
 - This is a hobbyist/community project with no formal SLA, but genuine reports will
   always get a response.
